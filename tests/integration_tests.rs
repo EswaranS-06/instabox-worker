@@ -1716,3 +1716,468 @@ async fn tui_guidance_synopsis_flags_tab_wizard_path_cache_and_help() {
     let path_sugs = app.arg_suggestions();
     assert!(path_sugs.iter().any(|p| p.ends_with("alpha.txt")));
 }
+
+struct EnvRestore(Vec<(String, Option<String>)>);
+
+impl EnvRestore {
+    fn save(keys: &[&str]) -> Self {
+        Self(
+            keys.iter()
+                .map(|k| (k.to_string(), std::env::var(k).ok()))
+                .collect(),
+        )
+    }
+}
+
+impl Drop for EnvRestore {
+    fn drop(&mut self) {
+        for (k, v) in &self.0 {
+            match v {
+                Some(val) => std::env::set_var(k, val),
+                None => std::env::remove_var(k),
+            }
+        }
+    }
+}
+
+fn write_phase3_fakes(bin_dir: &Path, cli_log: &Path, node_log: &Path, worker_dir: &Path) {
+    fs::create_dir_all(bin_dir).unwrap();
+    fs::create_dir_all(worker_dir.join("scripts")).unwrap();
+    fs::write(
+        worker_dir.join("scripts/add-account.mjs"),
+        "// dummy file marker for exists() check\n",
+    )
+    .unwrap();
+
+    let ibx_script = format!(
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+LOG="{}"
+printf "CLI ARGV=%s | KEY=%s\n" "$*" "${{INSTABOX_API_KEY:-}}" >> "$LOG"
+
+ARGS=()
+for a in "$@"; do
+  if [[ "$a" != "--quiet" ]]; then ARGS+=("$a"); fi
+done
+
+cmd="${{ARGS[0]:-}}"
+case "$cmd" in
+  --version)
+    echo "instabox 0.8.499-phase3"
+    ;;
+  __complete)
+    cur=""
+    after_dd=()
+    seen_dd=0
+    for a in "${{ARGS[@]}}"; do
+      if [[ "$seen_dd" == "1" ]]; then
+        after_dd+=("$a")
+      elif [[ "$a" == "--" ]]; then
+        seen_dd=1
+      elif [[ "$a" == --cur=* ]]; then
+        cur="${{a#--cur=}}"
+      fi
+    done
+    if [[ "${{after_dd[0]:-}}" == "webhooks" ]]; then
+      echo "create"
+      echo "test"
+      echo "ls"
+    elif [[ "${{#after_dd[@]}}" -eq 0 ]]; then
+      echo "usage"
+      echo "whoami"
+      echo "webhooks"
+    fi
+    ;;
+  whoami)
+    echo '{{"userId":7,"login":"eswaran","org":{{"id":"org_onboard42","name":"E42","tier":"free","kind":"personal"}}}}'
+    ;;
+  usage)
+    echo '{{"machines":0,"snapshots":0,"allocatedDiskGiB":0,"limits":{{"maxMachines":1,"maxSnapshots":5,"maxStoredGiB":200}}}}'
+    ;;
+  webhooks)
+    sub="${{ARGS[1]:-}}"
+    case "$sub" in
+      create)
+        echo '{{"id":"wh_new99","orgId":"org_onboard42","url":"https://instabox-monitor.eswaransk06.workers.dev/","enabled":true,"secret":"whsec_FAKE_SIGNING_SECRET_9999"}}'
+        ;;
+      test)
+        echo '{{"delivered":true,"webhookId":"wh_new99","secretHint":"whsec_FAKE_SIGNING_SECRET_9999"}}'
+        ;;
+      *)
+        echo '{{"items":[]}}'
+        ;;
+    esac
+    ;;
+  *)
+    echo "ok $*"
+    ;;
+esac
+"#,
+        cli_log.display()
+    );
+    let ibx_bin = bin_dir.join("instabox");
+    fs::write(&ibx_bin, ibx_script).unwrap();
+    fs::set_permissions(&ibx_bin, Permissions::from_mode(0o755)).unwrap();
+
+    let node_script = format!(
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+LOG="{}"
+printf "CWD=%s|ARGS=%s|ORG_ID=%s|LABEL=%s|API_KEY=%s|WHSEC=%s|ENC=%s|CF_TOK=%s|CF_ACC=%s\n" \
+  "$(pwd)" "$*" "${{ORG_ID:-}}" "${{LABEL:-}}" "${{API_KEY:-}}" "${{WHSEC:-}}" \
+  "${{ENCRYPTION_KEY:-}}" "${{CLOUDFLARE_API_TOKEN:-}}" "${{CLOUDFLARE_ACCOUNT_ID:-}}" >> "$LOG"
+# Deliberately echo secrets so we prove ibx redacts all secrets from node stdout!
+echo "Upserted ${{ORG_ID:-}} (${{LABEL:-}}) key=${{API_KEY:-}} wh=${{WHSEC:-}} ENCRYPTION_KEY=${{ENCRYPTION_KEY:-}} CLOUDFLARE_API_TOKEN=${{CLOUDFLARE_API_TOKEN:-}}"
+"#,
+        node_log.display()
+    );
+    let node_bin = bin_dir.join("node");
+    fs::write(&node_bin, node_script).unwrap();
+    fs::set_permissions(&node_bin, Permissions::from_mode(0o755)).unwrap();
+}
+
+async fn pump_until_worker_done(app: &mut AppState) -> String {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        assert!(!rem.is_zero(), "timed out waiting for WorkerDone");
+        let ev = tokio::time::timeout(rem, app.rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let done_summary = match &ev {
+            AppEvent::WorkerDone { summary, .. } => Some(summary.clone()),
+            _ => None,
+        };
+        app.handle_app_event(ev);
+        if let Some(s) = done_summary {
+            return s;
+        }
+    }
+}
+
+#[tokio::test]
+async fn phase3_account_onboard_sync_health_and_secret_redaction() {
+    let _guard = path_lock().lock().await;
+    let _env_restore = EnvRestore::save(&[
+        "PATH",
+        "CLOUDFLARE_API_TOKEN",
+        "CLOUDFLARE_ACCOUNT_ID",
+        "ENCRYPTION_KEY",
+    ]);
+
+    let tmp = TempDir::new().unwrap();
+    let bin_dir = tmp.path().join("bin");
+    let vdir = tmp.path().join("vault");
+    let worker_dir = tmp.path().join("worker");
+    let cli_log = tmp.path().join("cli.log");
+    let node_log = tmp.path().join("node.log");
+    write_phase3_fakes(&bin_dir, &cli_log, &node_log, &worker_dir);
+
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    std::env::set_var("PATH", format!("{}:{orig_path}", bin_dir.display()));
+    std::env::set_var("CLOUDFLARE_API_TOKEN", "cf_fake_token_secret_8888");
+    std::env::set_var("CLOUDFLARE_ACCOUNT_ID", "cf_acct_fake_1234");
+    std::env::set_var("ENCRYPTION_KEY", "fake_enc_key_base64_32bytes_padding_ok==");
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/orgs"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "orgs": [{"id": "org_onboard42", "name": "E42", "tier": "free", "kind": "personal", "personal": true}]
+        })))
+        .mount(&server)
+        .await;
+
+    // 1st /health (baseline before sync) -> 10 accounts; subsequent calls -> 11 accounts
+    Mock::given(method("GET"))
+        .and(path("/health"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "ok": true, "missing": [], "optionalMissing": [], "accounts": 10
+        })))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/health"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "ok": true, "missing": [], "optionalMissing": [], "accounts": 11
+        })))
+        .mount(&server)
+        .await;
+
+    let cat = discover_catalog().await.unwrap();
+    save_cached_catalog(&vdir, &cat).unwrap();
+
+    let mut app = AppState::new(vdir.clone());
+    app.api_base_url = server.uri();
+    app.worker_base_url = server.uri();
+    app.worker_dir = worker_dir.clone();
+    app.worker_cache_wait_secs = 0; // fast deterministic wait in test
+    app.max_retry_wait_secs = 0;
+
+    for cmd_id in ["account onboard", "sync-to-worker", "worker-health"] {
+        assert!(
+            app.commands.iter().any(|c| c.id == cmd_id),
+            "missing Phase 3 command {cmd_id}"
+        );
+    }
+
+    // 1) Run `account onboard` Step 1 (verify key + fetch org_id)
+    app.input = "account onboard".to_string();
+    app.recompute_palette();
+    app.submit_palette();
+    assert!(app.pending_onboard);
+    for ch in "E42".chars() {
+        app.handle_key(key_ev(KeyCode::Char(ch)));
+    }
+    app.handle_key(key_ev(KeyCode::Tab));
+    for ch in "ibk_onboard_fake_4242".chars() {
+        app.handle_key(key_ev(KeyCode::Char(ch)));
+    }
+    app.handle_key(key_ev(KeyCode::Enter));
+
+    let ev_add = tokio::time::timeout(Duration::from_secs(3), app.rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    app.handle_app_event(ev_add);
+    assert!(matches!(
+        app.modal,
+        ModalState::OnboardConfirmWebhook { ref org_id, .. } if org_id == "org_onboard42"
+    ));
+
+    // Step 2: Confirm modal requires typed "yes"
+    let backend = TestBackend::new(120, 36);
+    let mut terminal = Terminal::new(backend).unwrap();
+    let confirm_screen = render_screen(&mut terminal, &mut app);
+    assert!(confirm_screen.contains("org_onboard42"));
+    assert!(confirm_screen.contains("sandbox.*"));
+
+    for ch in "nope".chars() {
+        app.handle_key(key_ev(KeyCode::Char(ch)));
+    }
+    app.handle_key(key_ev(KeyCode::Enter));
+    assert!(matches!(
+        app.modal,
+        ModalState::OnboardConfirmWebhook { .. }
+    ));
+    for _ in 0..4 {
+        app.handle_key(key_ev(KeyCode::Backspace));
+    }
+    for ch in "yes".chars() {
+        app.handle_key(key_ev(KeyCode::Char(ch)));
+    }
+    app.handle_key(key_ev(KeyCode::Enter));
+
+    // Steps 2 -> 3 -> 4 complete
+    let summary = pump_until_worker_done(&mut app).await;
+    assert!(summary.contains("complete"));
+    assert!(summary.contains("wh_new99"));
+
+    // Verify CLI calls: webhooks create had worker URL, --org org_onboard42, sandbox.* & snapshot.*, --json; then webhooks test
+    let cli_log_txt = fs::read_to_string(&cli_log).unwrap();
+    let wh_create_line = cli_log_txt
+        .lines()
+        .find(|l| l.contains("CLI ARGV=webhooks create "))
+        .expect("webhooks create execution logged");
+    assert!(wh_create_line.contains(&format!("{}/", server.uri().trim_end_matches('/'))));
+    assert!(wh_create_line.contains("--org org_onboard42"));
+    for ev_name in [
+        "sandbox.created",
+        "sandbox.started",
+        "sandbox.stopped",
+        "sandbox.suspended",
+        "sandbox.error",
+        "sandbox.deleted",
+        "snapshot.created",
+        "snapshot.failed",
+        "snapshot.deleted",
+    ] {
+        assert!(
+            wh_create_line.contains(&format!("--event {ev_name}")),
+            "missing event {ev_name} in: {wh_create_line}"
+        );
+    }
+    assert!(wh_create_line.contains("--json"));
+
+    let wh_test_line = cli_log_txt
+        .lines()
+        .find(|l| l.contains("CLI ARGV=webhooks test "))
+        .expect("webhooks test execution logged");
+    assert!(wh_test_line.contains("wh_new99"));
+    assert!(wh_test_line.contains("--org org_onboard42"));
+
+    // Verify fake node received exact env vars & cwd = worker_dir
+    let node_log_txt = fs::read_to_string(&node_log).unwrap();
+    let first_node = node_log_txt.lines().next().unwrap();
+    assert!(first_node.contains(&format!("CWD={}", worker_dir.display())));
+    assert!(first_node.contains("ARGS=scripts/add-account.mjs"));
+    assert!(first_node.contains("ORG_ID=org_onboard42"));
+    assert!(first_node.contains("LABEL=E42"));
+    assert!(first_node.contains("API_KEY=ibk_onboard_fake_4242"));
+    assert!(first_node.contains("WHSEC=whsec_FAKE_SIGNING_SECRET_9999"));
+    assert!(first_node.contains("ENC=fake_enc_key_base64_32bytes_padding_ok=="));
+    assert!(first_node.contains("CF_TOK=cf_fake_token_secret_8888"));
+    assert!(first_node.contains("CF_ACC=cf_acct_fake_1234"));
+
+    // Verify ZERO secrets leaked to UI output/summary/status_notice!
+    let all_output = app.output.iter().cloned().collect::<Vec<_>>().join("\n");
+    for secret in [
+        "ibk_onboard_fake_4242",
+        "whsec_FAKE_SIGNING_SECRET_9999",
+        "fake_enc_key_base64_32bytes_padding_ok==",
+        "cf_fake_token_secret_8888",
+    ] {
+        assert!(
+            !all_output.contains(secret),
+            "leaked secret in output: {secret}"
+        );
+        assert!(
+            !summary.contains(secret),
+            "leaked secret in summary: {secret}"
+        );
+        assert!(
+            !app.status_notice.as_deref().unwrap_or("").contains(secret),
+            "leaked secret in notice"
+        );
+    }
+
+    // 2) Test `sync-to-worker` after rotation: reuses stored org_id (no prompt!) & passes WHSEC=""
+    app.vault
+        .rotate(&app.accounts[0].id, "ibk_rotated_fake_9090", Some(true))
+        .unwrap();
+    app.reload_accounts();
+    fs::write(&node_log, "").unwrap();
+    app.input = "sync-to-worker".to_string();
+    app.recompute_palette();
+    app.submit_palette();
+    assert!(matches!(app.modal, ModalState::None)); // Did NOT ask for org_id!
+    let sync_summary = pump_until_worker_done(&mut app).await;
+    assert!(sync_summary.contains("sync-to-worker OK"));
+
+    let sync_node = fs::read_to_string(&node_log).unwrap();
+    assert!(sync_node.contains("ORG_ID=org_onboard42"));
+    assert!(sync_node.contains("API_KEY=ibk_rotated_fake_9090"));
+    assert!(sync_node.contains("WHSEC=|")); // WHSEC left empty so D1 keeps existing signing secret!
+    assert!(!app
+        .output
+        .iter()
+        .any(|l| l.contains("ibk_rotated_fake_9090")));
+
+    // 3) Test `worker-health` standalone command
+    app.input = "worker-health".to_string();
+    app.recompute_palette();
+    app.submit_palette();
+    let health_summary = pump_until_worker_done(&mut app).await;
+    assert!(health_summary.contains("ok=true") && health_summary.contains("accounts=11"));
+}
+
+#[tokio::test]
+async fn phase3_missing_env_stops_and_non_increasing_health_stops_without_webhook_test() {
+    let _guard = path_lock().lock().await;
+    let _env_restore = EnvRestore::save(&[
+        "PATH",
+        "CLOUDFLARE_API_TOKEN",
+        "CLOUDFLARE_ACCOUNT_ID",
+        "ENCRYPTION_KEY",
+    ]);
+
+    let tmp = TempDir::new().unwrap();
+    let bin_dir = tmp.path().join("bin");
+    let vdir = tmp.path().join("vault");
+    let worker_dir = tmp.path().join("worker");
+    let cli_log = tmp.path().join("cli.log");
+    let node_log = tmp.path().join("node.log");
+    write_phase3_fakes(&bin_dir, &cli_log, &node_log, &worker_dir);
+    fs::write(&node_log, "").unwrap();
+
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    std::env::set_var("PATH", format!("{}:{orig_path}", bin_dir.display()));
+    std::env::set_var("CLOUDFLARE_API_TOKEN", "cf_tok_test_000");
+    std::env::remove_var("CLOUDFLARE_ACCOUNT_ID");
+    std::env::remove_var("ENCRYPTION_KEY");
+
+    let server = MockServer::start().await;
+    // Health always returns 10 accounts (does NOT go up)
+    Mock::given(method("GET"))
+        .and(path("/health"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "ok": true, "missing": [], "optionalMissing": [], "accounts": 10
+        })))
+        .mount(&server)
+        .await;
+
+    let mut cmds = builtin_commands();
+    cmds.push(make_test_cmd("usage", CommandCategory::InstaBoxCli));
+    save_cached_catalog(
+        &vdir,
+        &CachedCatalog {
+            schema_version: CATALOG_SCHEMA_VERSION,
+            cli_version: "instabox 0.8.499".to_string(),
+            commands: cmds,
+        },
+    )
+    .unwrap();
+
+    let mut app = AppState::new(vdir);
+    app.api_base_url = server.uri();
+    app.worker_base_url = server.uri();
+    app.worker_dir = worker_dir;
+    app.worker_cache_wait_secs = 0;
+
+    let acc = app
+        .vault
+        .add(
+            "E42",
+            "ibk_onboard_fake_4242",
+            Some("org_onboard42"),
+            true,
+            Some(true),
+        )
+        .unwrap();
+    app.reload_accounts();
+
+    // 1) sync-to-worker stops & names missing CLOUDFLARE_ACCOUNT_ID and ENCRYPTION_KEY without calling node
+    app.input = "sync-to-worker".to_string();
+    app.recompute_palette();
+    app.submit_palette();
+    let out1 = app.output.iter().cloned().collect::<Vec<_>>().join("\n");
+    assert!(out1.contains("CLOUDFLARE_ACCOUNT_ID"));
+    assert!(out1.contains("ENCRYPTION_KEY"));
+    assert!(fs::read_to_string(&node_log).unwrap().is_empty());
+
+    // 2) account onboard Step 3 stops when ENCRYPTION_KEY is missing without calling node, and scrubs whsec
+    app.modal = ModalState::OnboardConfirmWebhook {
+        account_id: acc.id.clone(),
+        account_name: acc.name.clone(),
+        org_id: "org_onboard42".to_string(),
+        typed: "yes".to_string(),
+        error: None,
+    };
+    app.handle_key(key_ev(KeyCode::Enter));
+    let miss_summary = pump_until_worker_done(&mut app).await;
+    assert!(
+        miss_summary.contains("CLOUDFLARE_ACCOUNT_ID") && miss_summary.contains("ENCRYPTION_KEY")
+    );
+    assert!(fs::read_to_string(&node_log).unwrap().is_empty());
+    assert!(!miss_summary.contains("whsec_FAKE_SIGNING_SECRET_9999"));
+
+    // 3) With all env vars set, if /health count stays 10 (does not increase), stops before `webhooks test`!
+    std::env::set_var("CLOUDFLARE_ACCOUNT_ID", "cf_acc_000");
+    std::env::set_var("ENCRYPTION_KEY", "fake_enc_key_base64_32bytes_padding_ok==");
+    fs::write(&cli_log, "").unwrap();
+    app.modal = ModalState::OnboardConfirmWebhook {
+        account_id: acc.id,
+        account_name: acc.name,
+        org_id: "org_onboard42".to_string(),
+        typed: "yes".to_string(),
+        error: None,
+    };
+    app.handle_key(key_ev(KeyCode::Enter));
+    let no_inc_summary = pump_until_worker_done(&mut app).await;
+    assert!(no_inc_summary.contains("did not increase"));
+    let cli_after = fs::read_to_string(&cli_log).unwrap();
+    assert!(cli_after.contains("webhooks create"));
+    assert!(!cli_after.contains("webhooks test"));
+}

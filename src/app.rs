@@ -28,6 +28,11 @@ use crate::runner::{
     table_kind_for_path, verify_key_via_cli, PlanUsage, RunnerEvent,
 };
 use crate::vault::{AccountSummary, Vault};
+use crate::worker::{
+    check_worker_sync_env, create_worker_webhook, fetch_worker_health, run_worker_add_account,
+    test_worker_webhook, worker_label, DEFAULT_WORKER_DIR, DEFAULT_WORKER_URL,
+    ONBOARD_WEBHOOK_EVENTS, WORKER_CACHE_WAIT_SECS,
+};
 
 pub const MAX_OUTPUT_LINES: usize = 5000;
 const SUGGESTION_CACHE_TTL: Duration = Duration::from_secs(10);
@@ -80,6 +85,11 @@ pub enum AppEvent {
     TestKeyResult {
         account_id: String,
         result: Result<String, String>,
+    },
+    WorkerProgress(String),
+    WorkerDone {
+        summary: String,
+        notice: Option<String>,
     },
     RunInteractive {
         args: Vec<String>,
@@ -153,6 +163,13 @@ pub enum ModalState {
         account_idx: usize,
         status: Option<String>,
     },
+    OnboardConfirmWebhook {
+        account_id: String,
+        account_name: String,
+        org_id: String,
+        typed: String,
+        error: Option<String>,
+    },
     ConfirmDestructive {
         cmd_label: String,
         args: Vec<String>,
@@ -174,9 +191,13 @@ pub struct AppState {
     pub matcher: Matcher,
 
     pub api_base_url: String,
+    pub worker_base_url: String,
+    pub worker_dir: PathBuf,
+    pub worker_cache_wait_secs: u64,
     pub http_client: Client,
     pub max_retry_wait_secs: u64,
     pub usage_by_account: BTreeMap<String, PlanUsage>,
+    pub pending_onboard: bool,
 
     // Palette state
     pub input: String,
@@ -252,9 +273,13 @@ impl AppState {
             history,
             matcher: make_matcher(),
             api_base_url: DEFAULT_API_BASE.to_string(),
+            worker_base_url: DEFAULT_WORKER_URL.to_string(),
+            worker_dir: PathBuf::from(DEFAULT_WORKER_DIR),
+            worker_cache_wait_secs: WORKER_CACHE_WAIT_SECS,
             http_client,
             max_retry_wait_secs: 10,
             usage_by_account: BTreeMap::new(),
+            pending_onboard: false,
             input: String::new(),
             filtered: Vec::new(),
             selected_cmd: 0,
@@ -1057,6 +1082,18 @@ impl AppState {
                     self.push_output(&format!("account test FAIL: {err}"));
                 }
             },
+            AppEvent::WorkerProgress(line) => {
+                self.push_output(&line);
+            }
+            AppEvent::WorkerDone { summary, notice } => {
+                self.running_label = None;
+                self.cancel_tx = None;
+                self.last_command_summary = summary.clone();
+                if let Some(n) = notice {
+                    self.status_notice = Some(n);
+                }
+                self.push_output(&summary);
+            }
             other @ (AppEvent::RunInteractive { .. } | AppEvent::Osc52Copy(_) | AppEvent::Quit) => {
                 return Some(other);
             }
@@ -1091,9 +1128,28 @@ impl AppState {
                     let worker_cmd = worker_add_command(&o.id, &acc.name);
                     self.push_output(&format!("Worker add command: {worker_cmd}"));
                     self.copy_text_osc52(&o.id);
-                    self.status_notice =
-                        Some(format!("Added {} · org {} (copied)", acc.name, o.id));
+                    if self.pending_onboard {
+                        self.pending_onboard = false;
+                        self.modal = ModalState::OnboardConfirmWebhook {
+                            account_id: acc.id.clone(),
+                            account_name: acc.name.clone(),
+                            org_id: o.id.clone(),
+                            typed: String::new(),
+                            error: None,
+                        };
+                        self.status_notice = Some(format!(
+                            "Onboard [2/4]: type 'yes' to create webhook for {}",
+                            o.id
+                        ));
+                    } else {
+                        self.status_notice =
+                            Some(format!("Added {} · org {} (copied)", acc.name, o.id));
+                    }
                 } else {
+                    if self.pending_onboard {
+                        self.pending_onboard = false;
+                        self.push_output("Onboard stopped: no org_id resolved for this account.");
+                    }
                     self.status_notice = Some(format!("Added {} ({})", acc.name, acc.masked_key));
                 }
                 self.spawn_usage_and_machines();
@@ -1543,6 +1599,7 @@ impl AppState {
                 self.modal = ModalState::AccountSwitcher { selected: idx };
             }
             "account add" => {
+                self.pending_onboard = false;
                 self.modal = ModalState::AddAccount {
                     name: String::new(),
                     key: Zeroizing::new(String::new()),
@@ -1551,6 +1608,124 @@ impl AppState {
                     verifying: false,
                     failed_once: false,
                 };
+            }
+            "account onboard" => {
+                self.pending_onboard = true;
+                self.modal = ModalState::AddAccount {
+                    name: String::new(),
+                    key: Zeroizing::new(String::new()),
+                    focus_field: 0,
+                    error: None,
+                    verifying: false,
+                    failed_once: false,
+                };
+            }
+            "sync-to-worker" => {
+                let Some(acc) = self.active_account.clone() else {
+                    self.status_notice =
+                        Some("No active account. Add or switch first.".to_string());
+                    self.push_output("sync-to-worker stopped: no active account.");
+                    return;
+                };
+                let Some(org_id) = acc.org_id.clone() else {
+                    let msg = format!(
+                        "sync-to-worker stopped: '{}' has no stored org_id in vault; run 'account org' first.",
+                        acc.name
+                    );
+                    self.status_notice = Some(msg.clone());
+                    self.push_output(&msg);
+                    return;
+                };
+                let env_vars = match check_worker_sync_env() {
+                    Ok(e) => e,
+                    Err(err) => {
+                        let msg = err.to_string();
+                        self.status_notice = Some(msg.clone());
+                        self.push_output(&format!("sync-to-worker stopped: {msg}"));
+                        return;
+                    }
+                };
+                let Ok(key) = self.vault.get_key(&acc.id) else {
+                    self.status_notice = Some("Failed to decrypt active API key.".to_string());
+                    return;
+                };
+                let label = worker_label(&acc.name);
+                let worker_dir = self.worker_dir.clone();
+                let worker_url = self.worker_base_url.clone();
+                let http = self.http_client.clone();
+                let tx = self.tx.clone();
+                self.running_label = Some(format!("sync-to-worker {org_id} ({label})"));
+                self.push_output(&format!(
+                    "> sync-to-worker: org_id={org_id} (from vault) LABEL={label} WHSEC=(kept)"
+                ));
+                tokio::spawn(async move {
+                    // Key rotation sync leaves WHSEC empty so D1 keeps the existing signing secret.
+                    match run_worker_add_account(&worker_dir, &org_id, &label, &key, "", &env_vars)
+                        .await
+                    {
+                        Ok(lines) => {
+                            for line in lines {
+                                let _ = tx.send(AppEvent::WorkerProgress(line));
+                            }
+                            let health_note = match fetch_worker_health(&worker_url, &http).await {
+                                Ok(h) => {
+                                    format!("Worker /health: ok={}, accounts={}", h.ok, h.accounts)
+                                }
+                                Err(e) => format!("Worker /health skipped: {e}"),
+                            };
+                            let _ = tx.send(AppEvent::WorkerDone {
+                                summary: format!(
+                                    "sync-to-worker OK: {org_id} ({label}) · {health_note}"
+                                ),
+                                notice: Some(format!("Synced {org_id} to Worker D1")),
+                            });
+                        }
+                        Err(e) => {
+                            let _ = tx.send(AppEvent::WorkerDone {
+                                summary: format!("sync-to-worker failed: {e}"),
+                                notice: Some("sync-to-worker failed".to_string()),
+                            });
+                        }
+                    }
+                });
+            }
+            "worker-health" => {
+                let worker_url = self.worker_base_url.clone();
+                let http = self.http_client.clone();
+                let tx = self.tx.clone();
+                self.running_label = Some("worker-health".to_string());
+                tokio::spawn(async move {
+                    match fetch_worker_health(&worker_url, &http).await {
+                        Ok(h) => {
+                            let missing = if h.missing.is_empty() {
+                                "none".to_string()
+                            } else {
+                                h.missing.join(", ")
+                            };
+                            let opt = if h.optional_missing.is_empty() {
+                                "none".to_string()
+                            } else {
+                                h.optional_missing.join(", ")
+                            };
+                            let _ = tx.send(AppEvent::WorkerDone {
+                                summary: format!(
+                                    "Worker /health: ok={}, accounts={}, missing=[{}], optionalMissing=[{}]",
+                                    h.ok, h.accounts, missing, opt
+                                ),
+                                notice: Some(format!(
+                                    "Worker ok={} ({} accounts)",
+                                    h.ok, h.accounts
+                                )),
+                            });
+                        }
+                        Err(e) => {
+                            let _ = tx.send(AppEvent::WorkerDone {
+                                summary: format!("worker-health failed: {e}"),
+                                notice: Some("worker-health failed".to_string()),
+                            });
+                        }
+                    }
+                });
             }
             "account rotate" => {
                 if self.accounts.is_empty() {
@@ -1779,6 +1954,7 @@ impl AppState {
 
     fn handle_modal_key(&mut self, key: KeyEvent) {
         if key.code == KeyCode::Esc {
+            self.pending_onboard = false;
             self.modal = ModalState::None;
             return;
         }
@@ -2112,6 +2288,220 @@ impl AppState {
                     _ => {}
                 }
             }
+            ModalState::OnboardConfirmWebhook {
+                account_id,
+                account_name,
+                org_id,
+                typed,
+                error,
+            } => match key.code {
+                KeyCode::Backspace => {
+                    typed.pop();
+                }
+                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    typed.push(c);
+                }
+                KeyCode::Enter => {
+                    if typed.trim() != "yes" {
+                        *error = Some("Type 'yes' exactly to confirm".to_string());
+                        return;
+                    }
+                    let acc_id = account_id.clone();
+                    let acc_name = account_name.clone();
+                    let oid = org_id.clone();
+                    let Ok(api_key) = self.vault.get_key(&acc_id) else {
+                        *error = Some("Failed to decrypt saved API key.".to_string());
+                        return;
+                    };
+
+                    self.modal = ModalState::None;
+                    self.pending_onboard = false;
+                    let label = worker_label(&acc_name);
+                    let worker_url = self.worker_base_url.clone();
+                    let worker_dir = self.worker_dir.clone();
+                    let wait_secs = self.worker_cache_wait_secs;
+                    let http = self.http_client.clone();
+                    let tx = self.tx.clone();
+
+                    if let Some(prev_cancel) = self.cancel_tx.take() {
+                        let _ = prev_cancel.send(());
+                    }
+                    let (cancel_tx, mut cancel_rx) = oneshot::channel();
+                    self.cancel_tx = Some(cancel_tx);
+                    self.running_label = Some(format!("account onboard {oid}"));
+                    self.push_output(&format!(
+                        "> account onboard: org_id={oid} LABEL={label} url={worker_url}/"
+                    ));
+
+                    tokio::spawn(async move {
+                        let before_count = match fetch_worker_health(&worker_url, &http).await {
+                            Ok(h) => {
+                                let _ = tx.send(AppEvent::WorkerProgress(format!(
+                                    "Onboard [2/4] Worker /health before sync: ok={}, accounts={}",
+                                    h.ok, h.accounts
+                                )));
+                                Some(h.accounts)
+                            }
+                            Err(e) => {
+                                let _ = tx.send(AppEvent::WorkerProgress(format!(
+                                    "Onboard [2/4] Baseline Worker /health unavailable ({e}); continuing"
+                                )));
+                                None
+                            }
+                        };
+
+                        let created = match create_worker_webhook(
+                            &api_key,
+                            &oid,
+                            &worker_url,
+                            ONBOARD_WEBHOOK_EVENTS,
+                        )
+                        .await
+                        {
+                            Ok(c) => c,
+                            Err(e) => {
+                                let _ = tx.send(AppEvent::WorkerDone {
+                                    summary: format!("Onboard [2/4] stopped: {e}"),
+                                    notice: Some("Onboard webhook create failed".to_string()),
+                                });
+                                return;
+                            }
+                        };
+
+                        let _ = tx.send(AppEvent::WorkerProgress(format!(
+                            "Onboard [2/4] Created webhook {} for {oid} (signing secret captured securely, never logged)",
+                            created.id
+                        )));
+
+                        let sync_env = match check_worker_sync_env() {
+                            Ok(env_vars) => env_vars,
+                            Err(e) => {
+                                let _ = tx.send(AppEvent::WorkerDone {
+                                    summary: format!(
+                                        "Onboard [3/4] stopped: {}",
+                                        redact_with_extra(
+                                            &e.to_string(),
+                                            &[&api_key, &created.secret]
+                                        )
+                                    ),
+                                    notice: Some("Onboard stopped: missing env var(s)".to_string()),
+                                });
+                                return;
+                            }
+                        };
+
+                        let lines = match run_worker_add_account(
+                            &worker_dir,
+                            &oid,
+                            &label,
+                            &api_key,
+                            &created.secret,
+                            &sync_env,
+                        )
+                        .await
+                        {
+                            Ok(lines) => lines,
+                            Err(e) => {
+                                let msg = redact_with_extra(
+                                    &e.to_string(),
+                                    &[
+                                        &api_key,
+                                        &created.secret,
+                                        &sync_env.encryption_key,
+                                        &sync_env.cloudflare_api_token,
+                                    ],
+                                );
+                                let _ = tx.send(AppEvent::WorkerDone {
+                                    summary: format!("Onboard [3/4] stopped: {msg}"),
+                                    notice: Some("Onboard Worker sync failed".to_string()),
+                                });
+                                return;
+                            }
+                        };
+
+                        for line in lines {
+                            let _ =
+                                tx.send(AppEvent::WorkerProgress(format!("Onboard [3/4] {line}")));
+                        }
+
+                        if wait_secs > 0 {
+                            let _ = tx.send(AppEvent::WorkerProgress(format!(
+                                "Onboard [4/4] Waiting {wait_secs}s for Worker 60s account cache..."
+                            )));
+                            tokio::select! {
+                                _ = tokio::time::sleep(Duration::from_secs(wait_secs)) => {}
+                                _ = &mut cancel_rx => {
+                                    let _ = tx.send(AppEvent::WorkerDone {
+                                        summary: "Onboard cancelled during Worker cache wait.".to_string(),
+                                        notice: Some("Onboard cancelled".to_string()),
+                                    });
+                                    return;
+                                }
+                            }
+                        }
+
+                        match fetch_worker_health(&worker_url, &http).await {
+                            Ok(after) => {
+                                let _ = tx.send(AppEvent::WorkerProgress(format!(
+                                    "Onboard [4/4] Worker /health after sync: ok={}, accounts={}",
+                                    after.ok, after.accounts
+                                )));
+                                if let Some(before) = before_count {
+                                    if after.accounts <= before {
+                                        let _ = tx.send(AppEvent::WorkerDone {
+                                            summary: format!(
+                                                "Onboard [4/4] stopped: Worker account count did not increase (before={before}, after={})",
+                                                after.accounts
+                                            ),
+                                            notice: Some("Worker count did not increase".to_string()),
+                                        });
+                                        return;
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                let _ = tx.send(AppEvent::WorkerDone {
+                                    summary: format!(
+                                        "Onboard [4/4] Worker /health check failed: {e}"
+                                    ),
+                                    notice: Some("Worker /health check failed".to_string()),
+                                });
+                                return;
+                            }
+                        }
+
+                        match test_worker_webhook(
+                            &api_key,
+                            &oid,
+                            &created.id,
+                            &[
+                                &created.secret,
+                                &sync_env.encryption_key,
+                                &sync_env.cloudflare_api_token,
+                            ],
+                        )
+                        .await
+                        {
+                            Ok(test_out) => {
+                                let _ = tx.send(AppEvent::WorkerDone {
+                                    summary: format!(
+                                        "Onboard [4/4] complete: {oid} ({label}) webhook {} tested OK ({test_out})",
+                                        created.id
+                                    ),
+                                    notice: Some(format!("Onboarded {acc_name} ({oid}) OK")),
+                                });
+                            }
+                            Err(e) => {
+                                let _ = tx.send(AppEvent::WorkerDone {
+                                    summary: format!("Onboard [4/4] webhooks test failed: {e}"),
+                                    notice: Some("Onboard webhooks test failed".to_string()),
+                                });
+                            }
+                        }
+                    });
+                }
+                _ => {}
+            },
             ModalState::ConfirmDestructive {
                 args,
                 expected_target,

@@ -6,3 +6,4 @@ pub mod redact;
 pub mod runner;
 pub mod ui;
 pub mod vault;
+pub mod worker;

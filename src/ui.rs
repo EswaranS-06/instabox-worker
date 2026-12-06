@@ -557,10 +557,15 @@ fn render_modal(f: &mut Frame, area: Rect, state: &AppState) {
                     Style::default().fg(Color::DarkGray),
                 ),
             ];
+            let add_title = if state.pending_onboard {
+                " Account Onboard (Step 1/4: Verify Key & Org) "
+            } else {
+                " Add Account "
+            };
             let p = Paragraph::new(Text::from(lines))
                 .block(
                     Block::default()
-                        .title(" Add Account ")
+                        .title(add_title)
                         .borders(Borders::ALL)
                         .border_style(Style::default().fg(Color::Cyan)),
                 )
@@ -762,6 +767,55 @@ fn render_modal(f: &mut Frame, area: Rect, state: &AppState) {
                     .borders(Borders::ALL)
                     .border_style(Style::default().fg(Color::Cyan)),
             );
+            f.render_widget(p, rect);
+        }
+        ModalState::OnboardConfirmWebhook {
+            account_name,
+            org_id,
+            typed,
+            error,
+            ..
+        } => {
+            let rect = centered_rect(76, 15, area);
+            f.render_widget(Clear, rect);
+            let label = crate::worker::worker_label(account_name);
+            let env_note = match crate::worker::check_worker_sync_env() {
+                Ok(_) => "Worker env vars (CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID, ENCRYPTION_KEY): OK".to_string(),
+                Err(e) => e.to_string(),
+            };
+            let lines = vec![
+                Line::styled(
+                    format!("Account: {account_name} (LABEL={label}) · org_id: {org_id}"),
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Line::raw(format!(
+                    "Webhook URL: {}/ (events: sandbox.* & snapshot.*)",
+                    state.worker_base_url.trim_end_matches('/')
+                )),
+                Line::styled(env_note, Style::default().fg(Color::Cyan)),
+                Line::raw(format!(
+                    "Type 'yes' to create webhook & push to Worker D1: {typed}"
+                )),
+                Line::raw(""),
+                Line::styled(
+                    error.clone().unwrap_or_default(),
+                    Style::default().fg(Color::Red),
+                ),
+                Line::styled(
+                    "Enter continue | Esc stop (keeps account in local vault)",
+                    Style::default().fg(Color::DarkGray),
+                ),
+            ];
+            let p = Paragraph::new(Text::from(lines))
+                .block(
+                    Block::default()
+                        .title(" Onboard Step 2/4: Webhook + Worker D1 Sync ")
+                        .borders(Borders::ALL)
+                        .border_style(Style::default().fg(Color::Cyan)),
+                )
+                .wrap(Wrap { trim: false });
             f.render_widget(p, rect);
         }
         ModalState::ConfirmDestructive {
