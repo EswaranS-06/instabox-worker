@@ -40,6 +40,7 @@
  * @property {unknown} [ORG_NAMES]
  * @property {unknown} [INSTABOX_KEYS]
  * @property {string} [SLACK_SIGNING_SECRET]
+ * @property {string} [SLACK_BOT_TOKEN]
  * @property {unknown} [SLACK_ALLOWED_USERS]
  * @property {string} [SLACK_ALLOWED_CHANNEL]
  * @property {string} [PUBLIC_URL]
@@ -121,9 +122,9 @@ const ACTIONS = {
   wake:   { path: "wake",    label: "Wake",   style: "primary" },
 };
 
-/** card buttons: the machine actions plus the SSH shortcut (not a machine endpoint)
+/** card buttons: the machine actions plus the SSH and Note shortcuts (not machine endpoints)
  * @type {Record<string, { path?: string, label: string, style?: string, confirm?: string }>} */
-const CARD_ACTIONS = { ...ACTIONS, ssh: { label: "SSH 1h" } };
+const CARD_ACTIONS = { ...ACTIONS, ssh: { label: "SSH 1h" }, note: { label: "Note" } };
 
 /** order of the machine names in the pickers (others follow in INSTABOX_KEYS order) */
 const ACCOUNT_ORDER = ["E02", "E06", "E20", "E27", "E38", "FIN", "VPN", "S555"];
@@ -692,11 +693,13 @@ function serveIcon(pathname) {
 /** @param {string} type @param {any} d @returns {string[]} */
 function actionNamesFor(type, d) {
   switch (type) {
-    case "sandbox.started":   return ["stop", "pause", "ssh"];
-    case "sandbox.stopped":   return ["start"];
+    case "sandbox.created":   return ["note"];
+    case "sandbox.started":   return ["stop", "pause", "ssh", "note"];
+    case "sandbox.stopped":   return ["start", "note"];
     // paused by you -> must resume; paused by idle / max-run -> wake
-    case "sandbox.suspended": return d.reason === "user" ? ["resume"] : ["wake"];
-    case "sandbox.error":     return ["start", "stop"];
+    case "sandbox.suspended": return [d.reason === "user" ? "resume" : "wake", "note"];
+    case "sandbox.error":     return ["start", "stop", "note"];
+    case "sandbox.deleted":   return ["note"];
     default:                  return [];
   }
 }
@@ -1289,6 +1292,385 @@ async function runMenuAction(env, payload, requestedOp, base) {
   return replyCard(responseUrl, "in_channel", card, base);
 }
 
+const NOTE_MODAL_CALLBACK_ID = "ib_note_modal";
+const NOTE_BLOCK_MACHINE = "ib_note_machine";
+const NOTE_BLOCK_PROJECT = "ib_note_project";
+const NOTE_BLOCK_PURPOSE = "ib_note_purpose";
+const NOTE_BLOCK_NOTES = "ib_note_notes";
+const MAX_MODAL_OPTIONS = 100;
+const MAX_OPTION_TEXT = 75;
+const MAX_PROJECT_LEN = 60;
+const MAX_PURPOSE_LEN = 300;
+const MAX_NOTES_LEN = 1000;
+const MAX_PRIVATE_METADATA = 3000;
+
+/** @param {unknown} v */
+const stripControlSingle = (v) => String(v ?? "").replace(/[\x00-\x1F\x7F]/g, "").trim();
+
+/** @param {unknown} v */
+const stripControlMulti = (v) => String(v ?? "").replace(/[\x00-\x09\x0B-\x1F\x7F]/g, "").trim();
+
+/**
+ * Builds the Slack modal view for editing a machine note.
+ * Pure function for easy testing.
+ * @param {{ channelId: string, machineId?: string | null, machines: any[], orgNames: Record<string, string> }} opts
+ */
+function buildNoteModal({ channelId, machineId = null, machines, orgNames }) {
+  const metaObj = { channel_id: String(channelId ?? "") };
+  if (machineId) metaObj.machine_id = String(machineId);
+  const private_metadata = cut(JSON.stringify(metaObj), MAX_PRIVATE_METADATA);
+
+  if (!Array.isArray(machines) || machines.length === 0) {
+    return {
+      type: "modal",
+      callback_id: NOTE_MODAL_CALLBACK_ID,
+      title: { type: "plain_text", text: "Machine note" },
+      close: { type: "plain_text", text: "Cancel" },
+      private_metadata,
+      blocks: [
+        {
+          type: "section",
+          text: { type: "mrkdwn", text: "No machines recorded yet. Run `/machines refresh` first." },
+        },
+      ],
+    };
+  }
+
+  /** @type {Map<string, any[]>} */
+  const byLabel = new Map();
+  for (const row of machines) {
+    if (!row?.machine_id) continue;
+    const label = accountLabel(orgNames, row.org_id);
+    if (!byLabel.has(label)) byLabel.set(label, []);
+    byLabel.get(label).push(row);
+  }
+
+  const orderIdx = (/** @type {string} */ l) => {
+    const idx = ACCOUNT_ORDER.indexOf(l.toUpperCase());
+    return idx >= 0 ? idx : ACCOUNT_ORDER.length;
+  };
+  const sortedLabels = [...byLabel.keys()].sort((a, b) => {
+    const diff = orderIdx(a) - orderIdx(b);
+    return diff !== 0 ? diff : a.localeCompare(b);
+  });
+
+  /** @type {any[]} */
+  const option_groups = [];
+  /** @type {any} */
+  let initialOption = null;
+  /** @type {any} */
+  let selectedRow = null;
+  let totalOptions = 0;
+
+  for (const label of sortedLabels) {
+    if (totalOptions >= MAX_MODAL_OPTIONS) break;
+    const groupRows = byLabel.get(label) ?? [];
+    /** @type {any[]} */
+    const options = [];
+    for (const row of groupRows) {
+      if (totalOptions >= MAX_MODAL_OPTIONS) break;
+      const mId = String(row.machine_id);
+      const mName = String(row.name ?? mId);
+      const opt = {
+        text: { type: "plain_text", text: cut(`${label} · ${mName}`, MAX_OPTION_TEXT) },
+        value: mId,
+      };
+      options.push(opt);
+      totalOptions += 1;
+      if (machineId && mId === machineId) {
+        initialOption = opt;
+        selectedRow = row;
+      }
+    }
+    if (options.length > 0) {
+      option_groups.push({ label: { type: "plain_text", text: cut(label, MAX_OPTION_TEXT) }, options });
+    }
+  }
+
+  /** @type {any} */
+  const selectEl = {
+    type: "static_select",
+    action_id: "machine_id",
+    placeholder: { type: "plain_text", text: "Select a machine" },
+    option_groups,
+  };
+  if (initialOption) selectEl.initial_option = initialOption;
+
+  /** @type {any} */
+  const projectEl = { type: "plain_text_input", action_id: "project", max_length: MAX_PROJECT_LEN };
+  if (selectedRow?.project) projectEl.initial_value = cut(String(selectedRow.project), MAX_PROJECT_LEN);
+
+  /** @type {any} */
+  const purposeEl = { type: "plain_text_input", action_id: "purpose", max_length: MAX_PURPOSE_LEN };
+  if (selectedRow?.purpose) purposeEl.initial_value = cut(String(selectedRow.purpose), MAX_PURPOSE_LEN);
+
+  /** @type {any} */
+  const notesEl = { type: "plain_text_input", action_id: "notes", multiline: true, max_length: MAX_NOTES_LEN };
+  if (selectedRow?.notes) notesEl.initial_value = cut(String(selectedRow.notes), MAX_NOTES_LEN);
+
+  return {
+    type: "modal",
+    callback_id: NOTE_MODAL_CALLBACK_ID,
+    title: { type: "plain_text", text: "Machine note" },
+    submit: { type: "plain_text", text: "Save" },
+    close: { type: "plain_text", text: "Cancel" },
+    private_metadata,
+    blocks: [
+      { type: "input", block_id: NOTE_BLOCK_MACHINE, label: { type: "plain_text", text: "Machine" }, element: selectEl },
+      { type: "input", block_id: NOTE_BLOCK_PROJECT, optional: true, label: { type: "plain_text", text: "Project" }, element: projectEl },
+      { type: "input", block_id: NOTE_BLOCK_PURPOSE, optional: false, label: { type: "plain_text", text: "Purpose" }, element: purposeEl },
+      { type: "input", block_id: NOTE_BLOCK_NOTES, optional: true, label: { type: "plain_text", text: "Notes" }, element: notesEl },
+    ],
+  };
+}
+
+/**
+ * Builds the Slack modal confirmation view after saving a machine note.
+ * @param {{ account: string, machineName: string, project: string | null, purpose: string }} info
+ */
+function buildNoteSavedView({ account, machineName, project, purpose }) {
+  const projText = project ? esc(project) : "-";
+  return {
+    type: "modal",
+    callback_id: "ib_note_saved",
+    title: { type: "plain_text", text: "Machine note" },
+    close: { type: "plain_text", text: "Close" },
+    blocks: [
+      {
+        type: "section",
+        text: {
+          type: "mrkdwn",
+          text: cut(
+            `Saved note for *${esc(account)}* · \`${safeCode(machineName)}\`\n*Project:* ${projText}\n*Purpose:* ${esc(purpose)}`,
+            MAX_TEXT
+          ),
+        },
+      },
+    ],
+  };
+}
+
+/**
+ * Fetches tracked machines from D1 for the note modal.
+ * @param {Env} env @returns {Promise<any[]>}
+ */
+async function listMachinesForModal(env) {
+  if (!env.DB) return [];
+  try {
+    const { results } = await env.DB.prepare(
+      "SELECT machine_id, org_id, name, purpose, project, notes, last_seen FROM machines ORDER BY last_seen DESC LIMIT 200"
+    ).all();
+    return Array.isArray(results) ? results : [];
+  } catch (err) {
+    console.error("listMachinesForModal failed:", String(err));
+    return [];
+  }
+}
+
+/**
+ * Calls Slack views.open with SLACK_BOT_TOKEN.
+ * @param {Env} env @param {unknown} triggerId @param {any} view
+ * @returns {Promise<{ ok: boolean, error?: string }>}
+ */
+async function openSlackModal(env, triggerId, view) {
+  const token = String(env.SLACK_BOT_TOKEN ?? "").trim();
+  if (!token) return { ok: false, error: "missing_slack_bot_token" };
+  const tid = String(triggerId ?? "").trim();
+  if (!tid) return { ok: false, error: "missing_trigger_id" };
+  try {
+    const res = await fetch("https://slack.com/api/views.open", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ trigger_id: tid, view }),
+    });
+    /** @type {any} */
+    let data = null;
+    try {
+      data = await res.json();
+    } catch {
+      // non-JSON
+    }
+    if (!res.ok || !data?.ok) {
+      return { ok: false, error: String(data?.error ?? `http_${res.status}`) };
+    }
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: String(err) };
+  }
+}
+
+/**
+ * Handles `view_submission` for `ib_note_modal`.
+ * @param {Env} env @param {any} payload @returns {Promise<Response>}
+ */
+async function handleNoteModalSubmission(env, payload) {
+  /** @param {any} body */
+  const json = (body) => new Response(JSON.stringify(body), { headers: { "content-type": "application/json" } });
+
+  /** @type {any} */
+  let meta = {};
+  try {
+    meta = JSON.parse(String(payload?.view?.private_metadata ?? "{}"));
+  } catch {
+    meta = {};
+  }
+
+  const userId = String(payload?.user?.id ?? "");
+  const channelId = String(meta?.channel_id ?? "");
+  const denied = authorize(env, userId, channelId);
+  if (denied) {
+    return json({ response_action: "errors", errors: { [NOTE_BLOCK_PURPOSE]: denied } });
+  }
+
+  const values = payload?.view?.state?.values ?? {};
+  const machineId = String(values?.[NOTE_BLOCK_MACHINE]?.machine_id?.selected_option?.value ?? meta?.machine_id ?? "").trim();
+  const project = stripControlSingle(values?.[NOTE_BLOCK_PROJECT]?.project?.value ?? "");
+  const purpose = stripControlSingle(values?.[NOTE_BLOCK_PURPOSE]?.purpose?.value ?? "");
+  const notes = stripControlMulti(values?.[NOTE_BLOCK_NOTES]?.notes?.value ?? "");
+
+  /** @type {Record<string, string>} */
+  const errors = {};
+  if (!purpose) errors[NOTE_BLOCK_PURPOSE] = "Purpose is required.";
+  else if (purpose.length > MAX_PURPOSE_LEN) errors[NOTE_BLOCK_PURPOSE] = `Purpose must be ${MAX_PURPOSE_LEN} characters or fewer.`;
+  if (project.length > MAX_PROJECT_LEN) errors[NOTE_BLOCK_PROJECT] = `Project must be ${MAX_PROJECT_LEN} characters or fewer.`;
+  if (notes.length > MAX_NOTES_LEN) errors[NOTE_BLOCK_NOTES] = `Notes must be ${MAX_NOTES_LEN} characters or fewer.`;
+
+  if (!env.DB) {
+    errors[NOTE_BLOCK_MACHINE] = "Database (DB) is not configured.";
+    return json({ response_action: "errors", errors });
+  }
+
+  const accounts = await loadAccounts(env);
+  /** @type {any} */
+  let row = null;
+  if (machineId) {
+    try {
+      const { results } = await env.DB.prepare(
+        "SELECT machine_id, org_id, name FROM machines WHERE machine_id = ? LIMIT 1"
+      ).bind(machineId).all();
+      row = results?.[0] ?? null;
+    } catch (err) {
+      console.error("machine lookup in modal submit failed:", String(err));
+    }
+  }
+
+  const orgId = String(row?.org_id ?? "");
+  const knownOrg = Boolean(orgId && (accounts.orgNames[orgId] || accounts.keys[orgId]));
+  if (!row || !knownOrg) {
+    errors[NOTE_BLOCK_MACHINE] = "Unknown machine or account.";
+  }
+
+  if (Object.keys(errors).length > 0) {
+    return json({ response_action: "errors", errors });
+  }
+
+  const now = new Date().toISOString();
+  try {
+    await env.DB.prepare(
+      `UPDATE machines
+       SET project = ?, purpose = ?, notes = ?, updated_by = ?, updated_at = ?
+       WHERE machine_id = ?`
+    ).bind(project || null, purpose, notes || null, userId, now, machineId).run();
+  } catch (err) {
+    console.error("save modal note failed:", String(err));
+    return json({ response_action: "errors", errors: { [NOTE_BLOCK_PURPOSE]: "Failed to save note to D1." } });
+  }
+
+  const account = accountLabel(accounts.orgNames, orgId);
+  const machineName = String(row.name ?? machineId);
+  return json({
+    response_action: "update",
+    view: buildNoteSavedView({ account, machineName, project: project || null, purpose }),
+  });
+}
+
+/**
+ * Opens the note modal from a card's "Note" button click.
+ * @param {Env} env @param {any} payload
+ */
+async function openNoteModalFromButton(env, payload) {
+  const responseUrl = payload?.response_url;
+  const userId = String(payload?.user?.id ?? "");
+  const channelId = String(payload?.channel?.id ?? payload?.container?.channel_id ?? "");
+  const denied = authorize(env, userId, channelId);
+  if (denied) {
+    await postToResponseUrl(responseUrl, { response_type: "ephemeral", text: denied });
+    return;
+  }
+
+  /** @type {any} */
+  let val = {};
+  try {
+    val = JSON.parse(String(payload?.actions?.[0]?.value ?? "{}"));
+  } catch {
+    await postToResponseUrl(responseUrl, { response_type: "ephemeral", text: "This button is damaged. Wait for a fresh alert card." });
+    return;
+  }
+
+  const machineId = String(val?.m ?? "");
+  const [accountsData, machines] = await Promise.all([loadAccounts(env), listMachinesForModal(env)]);
+  const view = buildNoteModal({ channelId, machineId: machineId || null, machines, orgNames: accountsData.orgNames });
+  const opened = await openSlackModal(env, payload?.trigger_id, view);
+  if (!opened.ok) {
+    await postToResponseUrl(responseUrl, {
+      response_type: "ephemeral",
+      text: `Could not open note modal (${opened.error}).`,
+    });
+  }
+}
+
+/**
+ * Refreshes tracked machines from InstaBox API for all configured accounts.
+ * @param {Env} env @param {AccountsData} accountsData @param {unknown} responseUrl
+ */
+async function refreshMachines(env, accountsData, responseUrl) {
+  if (!env.DB) {
+    await postToResponseUrl(responseUrl, { response_type: "ephemeral", text: "Database (DB) is not configured." });
+    return;
+  }
+
+  const entries = Object.entries(accountsData.keys).filter(([, key]) => Boolean(key));
+  const now = new Date().toISOString();
+  const settled = await Promise.all(
+    entries.map(async ([orgId, key]) => {
+      try {
+        const res = await instabox(env, key, "GET", "/v1/machines?limit=20");
+        if (!res.ok) return { orgId, ok: false, machines: [] };
+        const machines = Array.isArray(res.data?.machines) ? res.data.machines : [];
+        return { orgId, ok: true, machines };
+      } catch {
+        return { orgId, ok: false, machines: [] };
+      }
+    })
+  );
+
+  let machineCount = 0;
+  let accountCount = 0;
+  for (const item of settled) {
+    if (!item.ok) continue;
+    accountCount += 1;
+    for (const m of item.machines) {
+      if (!m?.id) continue;
+      await upsertMachineOnWebhook(env, {
+        machineId: String(m.id),
+        orgId: item.orgId,
+        name: typeof m.name === "string" ? m.name : null,
+        isStarted: m.state === "running",
+        now,
+      });
+      machineCount += 1;
+    }
+  }
+
+  await postToResponseUrl(responseUrl, {
+    response_type: "ephemeral",
+    text: `${machineCount} machines from ${accountCount} accounts`,
+  });
+}
+
 /**
  * Parses `/note <account label> <text>` (with optional `project=... | purpose` split at first ` | `).
  * Strips control chars and limits purpose to 300 chars.
@@ -1457,16 +1839,42 @@ async function handleMachinesCommand(env, accountsData) {
 
 /** /menu slash command: reply (within 3 s) with the panel, visible only to the caller.
  * 
- * @param {URLSearchParams} form @param {Env} env @returns {Promise<Response>} */
-async function handleSlashCommand(form, env) {
+ * @param {URLSearchParams} form @param {Env} env @param {Ctx} [ctx] @returns {Promise<Response>} */
+async function handleSlashCommand(form, env, ctx) {
   /** @param {any} body */
   const json = (body) => new Response(JSON.stringify(body), { headers: { "content-type": "application/json" } });
-  const denied = authorize(env, form.get("user_id") ?? "", form.get("channel_id") ?? "");
+  const userId = form.get("user_id") ?? "";
+  const channelId = form.get("channel_id") ?? "";
+  const denied = authorize(env, userId, channelId);
   if (denied) return json({ response_type: "ephemeral", text: denied });
   const accountsData = await loadAccounts(env);
   const command = String(form.get("command") ?? "");
-  if (command === "/note") return json(await handleNoteCommand(form, env, accountsData));
-  if (command === "/machines") return json(await handleMachinesCommand(env, accountsData));
+  if (command === "/note") {
+    const text = String(form.get("text") ?? "").trim();
+    if (!text) {
+      const machines = await listMachinesForModal(env);
+      const view = buildNoteModal({ channelId, machines, orgNames: accountsData.orgNames });
+      const opened = await openSlackModal(env, form.get("trigger_id"), view);
+      if (!opened.ok) {
+        return json({
+          response_type: "ephemeral",
+          text: `Could not open note modal (${opened.error}). Use \`/note <account> <purpose>\` instead.`,
+        });
+      }
+      return new Response("");
+    }
+    return json(await handleNoteCommand(form, env, accountsData));
+  }
+  if (command === "/machines") {
+    const sub = String(form.get("text") ?? "").trim().toLowerCase();
+    if (sub === "refresh") {
+      const work = refreshMachines(env, accountsData, form.get("response_url"));
+      if (ctx?.waitUntil) ctx.waitUntil(work);
+      else await work;
+      return json({ response_type: "ephemeral", text: "Refreshing machines..." });
+    }
+    return json(await handleMachinesCommand(env, accountsData));
+  }
   if (menuAccounts(accountsData).length === 0) return json({ response_type: "ephemeral", text: "No account has an API key stored yet. Add one with scripts/add-account.mjs." });
   const blocks = buildCommandPanel(accountsData, command);
   if (!blocks) return json({ response_type: "ephemeral", text: "Unknown command." });
@@ -1486,7 +1894,7 @@ async function handleSlackInteraction(req, env, ctx) {
   }
 
   const form = new URLSearchParams(raw);
-  if (form.has("command")) return await handleSlashCommand(form, env);
+  if (form.has("command")) return await handleSlashCommand(form, env, ctx);
 
   /** @type {any} */
   let payload;
@@ -1496,10 +1904,15 @@ async function handleSlackInteraction(req, env, ctx) {
     return new Response("bad payload", { status: 400 });
   }
 
+  if (payload?.type === "view_submission" && payload?.view?.callback_id === NOTE_MODAL_CALLBACK_ID) {
+    return await handleNoteModalSubmission(env, payload);
+  }
+
   const base = (env.PUBLIC_URL ?? new URL(req.url).origin).replace(/\/$/, "");
   const actionId = String(payload?.actions?.[0]?.action_id ?? "");
   if (payload?.type === "block_actions") {
-    if (actionId.startsWith("ib_m_")) ctx.waitUntil(runMenuAction(env, payload, actionId.slice(5), base));
+    if (actionId === "ib_note") await openNoteModalFromButton(env, payload);
+    else if (actionId.startsWith("ib_m_")) ctx.waitUntil(runMenuAction(env, payload, actionId.slice(5), base));
     else if (actionId.startsWith("ib_") && actionId !== PICK_ACTION_ID) ctx.waitUntil(runCardAction(env, payload, base));
   }
   return new Response(""); // Slack needs a 200 within 3 seconds
@@ -1593,9 +2006,13 @@ async function handleHealth(env) {
   if (!String(env.ENCRYPTION_KEY ?? "").trim()) missing.push("ENCRYPTION_KEY");
   if (!env.DB) missing.push("DB");
 
+  /** @type {string[]} */
+  const optionalMissing = [];
+  if (!String(env.SLACK_BOT_TOKEN ?? "").trim()) optionalMissing.push("SLACK_BOT_TOKEN");
+
   const accounts = await loadAccounts(env);
   const count = new Set([...Object.keys(accounts.orgNames), ...Object.keys(accounts.keys)]).size;
-  return new Response(JSON.stringify({ ok: missing.length === 0, missing, accounts: count }), {
+  return new Response(JSON.stringify({ ok: missing.length === 0, missing, optionalMissing, accounts: count }), {
     headers: { "content-type": "application/json" },
   });
 }
@@ -1640,6 +2057,12 @@ export const __test = {
   resolveAccountByLabel,
   handleNoteCommand,
   handleMachinesCommand,
+  buildNoteModal,
+  buildNoteSavedView,
+  openSlackModal,
+  handleNoteModalSubmission,
+  openNoteModalFromButton,
+  refreshMachines,
 };
 
 

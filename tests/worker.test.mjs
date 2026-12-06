@@ -27,6 +27,12 @@ const {
   parseNoteCommand,
   handleNoteCommand,
   handleMachinesCommand,
+  buildNoteModal,
+  buildNoteSavedView,
+  openSlackModal,
+  handleNoteModalSubmission,
+  openNoteModalFromButton,
+  refreshMachines,
 } = __test;
 
 /** Generates a random 32-byte base64 key for tests. */
@@ -261,7 +267,7 @@ test("fetch() webhook handler and GET /health", async () => {
   const healthRes = await worker.fetch(new Request("https://worker.example/health"), env, { waitUntil() {} });
   assert.equal(healthRes.status, 200);
   const healthJson = await healthRes.json();
-  assert.deepEqual(healthJson, { ok: true, missing: [], accounts: 1 });
+  assert.deepEqual(healthJson, { ok: true, missing: [], optionalMissing: ["SLACK_BOT_TOKEN"], accounts: 1 });
 
   const iconRes = await worker.fetch(new Request("https://worker.example/icon/started.png"), env, { waitUntil() {} });
   assert.equal(iconRes.status, 200);
@@ -454,5 +460,312 @@ test("Part 2: handleNoteCommand unknown label & upsert, handleMachinesCommand ou
   assert.match(machinesRes.blocks[0].text.text, /no purpose/);
   for (const b of machinesRes.blocks) {
     assert.ok(b.text.text.length <= 3000);
+  }
+});
+
+test("notes-modal: buildNoteModal limits, empty state, preselect & prefill, buildNoteSavedView", () => {
+  const emptyModal = buildNoteModal({ channelId: "C1", machines: [], orgNames: { org_1: "E27" } });
+  assert.equal(emptyModal.callback_id, "ib_note_modal");
+  assert.equal(emptyModal.submit, undefined);
+  assert.match(emptyModal.blocks[0].text.text, /\/machines refresh/);
+
+  const manyMachines = Array.from({ length: 120 }, (_, i) => ({
+    machine_id: `m_${i}`,
+    org_id: i % 2 === 0 ? "org_1" : "org_2",
+    name: `box-${i}`,
+    project: `proj-${i}`,
+    purpose: `purpose-${i}`,
+    notes: `notes-${i}`,
+  }));
+  const modal = buildNoteModal({
+    channelId: "C1",
+    machineId: "m_1",
+    machines: manyMachines,
+    orgNames: { org_1: "E27", org_2: "FIN" },
+  });
+
+  assert.equal(modal.type, "modal");
+  assert.equal(modal.callback_id, "ib_note_modal");
+  assert.equal(modal.title.text, "Machine note");
+  assert.equal(modal.submit.text, "Save");
+  assert.equal(modal.close.text, "Cancel");
+  assert.ok(modal.private_metadata.length <= 3000);
+  assert.deepEqual(JSON.parse(modal.private_metadata), { channel_id: "C1", machine_id: "m_1" });
+
+  // 1 static_select + 3 text input blocks
+  assert.equal(modal.blocks.length, 4);
+  const selectEl = modal.blocks[0].element;
+  assert.equal(selectEl.type, "static_select");
+  const totalOptions = selectEl.option_groups.reduce((sum, g) => sum + g.options.length, 0);
+  assert.equal(totalOptions, 100);
+  assert.equal(selectEl.initial_option.value, "m_1");
+  assert.equal(selectEl.initial_option.text.text, "FIN · box-1");
+
+  const textInputs = modal.blocks.slice(1);
+  assert.equal(textInputs.length, 3);
+  assert.equal(textInputs[0].element.max_length, 60);
+  assert.equal(textInputs[0].element.initial_value, "proj-1");
+  assert.equal(textInputs[1].element.max_length, 300);
+  assert.equal(textInputs[1].element.initial_value, "purpose-1");
+  assert.equal(textInputs[2].element.max_length, 1000);
+  assert.equal(textInputs[2].element.multiline, true);
+  assert.equal(textInputs[2].element.initial_value, "notes-1");
+
+  const saved = buildNoteSavedView({ account: "FIN", machineName: "box-1", project: "proj-1", purpose: "purpose-1" });
+  assert.equal(saved.type, "modal");
+  assert.equal(saved.submit, undefined);
+  assert.equal(saved.close.text, "Close");
+  assert.match(saved.blocks[0].text.text, /FIN/);
+  assert.match(saved.blocks[0].text.text, /box-1/);
+});
+
+test("notes-modal: /note opens views.open on empty text, handles errors, keeps /note E27 shortcut", async () => {
+  const signingSecret = "slack_sec";
+  const db = {
+    prepare() {
+      return {
+        all: async () => ({
+          results: [{ machine_id: "m_1", org_id: "org_1", name: "box-1", project: "p1", purpose: "purp", notes: "n1" }],
+        }),
+      };
+    },
+  };
+  const baseEnv = {
+    SLACK_SIGNING_SECRET: signingSecret,
+    SLACK_ALLOWED_USERS: "U1",
+    SLACK_ALLOWED_CHANNEL: "C1",
+    ORG_NAMES: JSON.stringify({ org_1: "E27" }),
+    INSTABOX_KEYS: JSON.stringify({ org_1: "ibk_1" }),
+    DB: db,
+  };
+
+  const makeSlashReq = async (params) => {
+    const body = new URLSearchParams(params).toString();
+    const headers = await signSlack(body, signingSecret);
+    return new Request("https://worker.example/slack", { method: "POST", headers, body });
+  };
+
+  // 1) Missing SLACK_BOT_TOKEN -> ephemeral error
+  resetAccountsCache();
+  const missingTokenRes = await worker.fetch(
+    await makeSlashReq({ command: "/note", text: "", user_id: "U1", channel_id: "C1", trigger_id: "trig_1" }),
+    baseEnv,
+    { waitUntil() {} }
+  );
+  const missingTokenJson = await missingTokenRes.json();
+  assert.equal(missingTokenJson.response_type, "ephemeral");
+  assert.match(missingTokenJson.text, /missing_slack_bot_token/);
+
+  // 2) Slack views.open ok:true -> empty 200 and verify call shape
+  const origFetch = globalThis.fetch;
+  let fetchCalls = [];
+  globalThis.fetch = async (url, init) => {
+    fetchCalls.push({ url, headers: init?.headers, body: JSON.parse(String(init?.body ?? "{}")) });
+    return new Response(JSON.stringify({ ok: true }), { status: 200 });
+  };
+  try {
+    const okRes = await worker.fetch(
+      await makeSlashReq({ command: "/note", text: "", user_id: "U1", channel_id: "C1", trigger_id: "trig_2" }),
+      { ...baseEnv, SLACK_BOT_TOKEN: "xoxb-test" },
+      { waitUntil() {} }
+    );
+    assert.equal(okRes.status, 200);
+    assert.equal(await okRes.text(), "");
+    assert.equal(fetchCalls.length, 1);
+    assert.equal(fetchCalls[0].url, "https://slack.com/api/views.open");
+    assert.equal(fetchCalls[0].headers.authorization, "Bearer xoxb-test");
+    assert.equal(fetchCalls[0].body.trigger_id, "trig_2");
+    assert.equal(fetchCalls[0].body.view.callback_id, "ib_note_modal");
+
+    // 3) Slack views.open ok:false -> ephemeral with Slack error name
+    globalThis.fetch = async () => new Response(JSON.stringify({ ok: false, error: "expired_trigger_id" }), { status: 200 });
+    const errRes = await worker.fetch(
+      await makeSlashReq({ command: "/note", text: "", user_id: "U1", channel_id: "C1", trigger_id: "trig_3" }),
+      { ...baseEnv, SLACK_BOT_TOKEN: "xoxb-test" },
+      { waitUntil() {} }
+    );
+    const errJson = await errRes.json();
+    assert.equal(errJson.response_type, "ephemeral");
+    assert.match(errJson.text, /expired_trigger_id/);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("notes-modal: view_submission success, unknown machine, empty purpose, unauthorized user", async () => {
+  /** @type {any[] | null} */
+  let updatedArgs = null;
+  const db = {
+    prepare(sql) {
+      const exec = (args) => ({
+        all: async () => {
+          if (sql.includes("WHERE machine_id = ?") && args[0] === "m_1") {
+            return { results: [{ machine_id: "m_1", org_id: "org_1", name: "box-1" }] };
+          }
+          return { results: [] };
+        },
+        run: async () => {
+          updatedArgs = args;
+          return { success: true };
+        },
+      });
+      return { bind: (...args) => exec(args) };
+    },
+  };
+  const env = {
+    SLACK_SIGNING_SECRET: "slack_sec",
+    SLACK_ALLOWED_USERS: "U1",
+    SLACK_ALLOWED_CHANNEL: "C1",
+    ORG_NAMES: JSON.stringify({ org_1: "E27" }),
+    INSTABOX_KEYS: JSON.stringify({ org_1: "ibk_1" }),
+    DB: db,
+  };
+  resetAccountsCache();
+
+  const makeSubmit = (overrides = {}) => ({
+    type: "view_submission",
+    user: { id: overrides.userId ?? "U1" },
+    view: {
+      callback_id: "ib_note_modal",
+      private_metadata: JSON.stringify({ channel_id: overrides.channelId ?? "C1" }),
+      state: {
+        values: {
+          ib_note_machine: { machine_id: { selected_option: { value: overrides.machineId ?? "m_1" } } },
+          ib_note_project: { project: { value: overrides.project ?? "secondbrain\x00" } },
+          ib_note_purpose: { purpose: { value: overrides.purpose ?? "Main dev box\x07" } },
+          ib_note_notes: { notes: { value: overrides.notes ?? "Line 1\nLine 2\x00" } },
+        },
+      },
+    },
+  });
+
+  // Unauthorized user
+  const unauth = await (await handleNoteModalSubmission(env, makeSubmit({ userId: "U99" }))).json();
+  assert.equal(unauth.response_action, "errors");
+  assert.ok(unauth.errors.ib_note_purpose);
+
+  // Empty purpose
+  const emptyPurp = await (await handleNoteModalSubmission(env, makeSubmit({ purpose: "   " }))).json();
+  assert.equal(emptyPurp.response_action, "errors");
+  assert.ok(emptyPurp.errors.ib_note_purpose);
+
+  // Unknown machine
+  const unknownMach = await (await handleNoteModalSubmission(env, makeSubmit({ machineId: "m_nope" }))).json();
+  assert.equal(unknownMach.response_action, "errors");
+  assert.ok(unknownMach.errors.ib_note_machine);
+
+  // Success
+  const ok = await (await handleNoteModalSubmission(env, makeSubmit())).json();
+  assert.equal(ok.response_action, "update");
+  assert.equal(ok.view.close.text, "Close");
+  assert.ok(updatedArgs);
+  assert.equal(updatedArgs[0], "secondbrain");
+  assert.equal(updatedArgs[1], "Main dev box");
+  assert.equal(updatedArgs[2], "Line 1\nLine 2");
+  assert.equal(updatedArgs[3], "U1");
+  assert.equal(updatedArgs[5], "m_1");
+});
+
+test("notes-modal: card Note button on all sandbox states and /machines refresh upsert", async () => {
+  const accounts = { keys: { org_1: "ibk_1", org_2: "ibk_2" }, orgNames: { org_1: "E27", org_2: "FIN" }, whsecs: [], whsecByOrg: {} };
+  const env = { SLACK_SIGNING_SECRET: "slack_sec", SLACK_BOT_TOKEN: "xoxb-test", SLACK_ALLOWED_USERS: "U1", SLACK_ALLOWED_CHANNEL: "C1" };
+
+  for (const evType of ["sandbox.created", "sandbox.started", "sandbox.stopped", "sandbox.suspended", "sandbox.error", "sandbox.deleted"]) {
+    const view = buildView({
+      type: evType,
+      orgId: "org_1",
+      createdAt: "2026-12-06T00:00:00Z",
+      data: { sandbox: { id: "m_1", name: "box-1" }, state: "running" },
+    }, env, accounts, null);
+    const actionsBlock = view.body.find((b) => b.type === "actions");
+    assert.ok(actionsBlock, `expected actions block on ${evType}`);
+    assert.ok(actionsBlock.elements.some((el) => el.action_id === "ib_note"), `expected ib_note button on ${evType}`);
+  }
+
+  // Test refreshMachines upsert + response_url summary
+  const upserts = [];
+  const fakeDb = {
+    prepare() {
+      return {
+        bind(...args) {
+          return {
+            run: async () => {
+              upserts.push(args);
+              return { success: true };
+            },
+          };
+        },
+      };
+    },
+  };
+
+  const origFetch = globalThis.fetch;
+  /** @type {any} */
+  let slackReply = null;
+  globalThis.fetch = async (url, init) => {
+    if (String(url).startsWith("https://api.instabox.sh/v1/machines")) {
+      const h = /** @type {any} */ (init?.headers ?? {});
+      const auth = String(h["X-API-Key"] ?? h["x-api-key"] ?? "");
+      const machines = auth.includes("ibk_1")
+        ? [{ id: "m_1", name: "box-1", state: "running" }, { id: "m_2", name: "box-2", state: "stopped" }]
+        : [{ id: "m_3", name: "fin-1", state: "suspended" }];
+      return new Response(JSON.stringify({ machines }), { status: 200 });
+    }
+    if (String(url) === "https://hooks.slack.com/actions/resp") {
+      slackReply = JSON.parse(String(init?.body ?? "{}"));
+      return new Response("ok", { status: 200 });
+    }
+    return new Response("not found", { status: 404 });
+  };
+  try {
+    await refreshMachines({ ...env, DB: fakeDb }, accounts, "https://hooks.slack.com/actions/resp");
+    assert.equal(upserts.length, 3);
+    assert.ok(slackReply);
+    assert.equal(slackReply.response_type, "ephemeral");
+    assert.equal(slackReply.text, "3 machines from 2 accounts");
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+
+  // Test card Note button via block_actions -> views.open preselected
+  /** @type {any} */
+  let openedPayload = null;
+  globalThis.fetch = async (url, init) => {
+    if (String(url) === "https://slack.com/api/views.open") {
+      openedPayload = JSON.parse(String(init?.body ?? "{}"));
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }
+    return new Response("ok", { status: 200 });
+  };
+  try {
+    const dbWithMachine = {
+      prepare() {
+        return {
+          all: async () => ({
+            results: [{ machine_id: "m_1", org_id: "org_1", name: "box-1", project: "p1", purpose: "purp", notes: "n1" }],
+          }),
+        };
+      },
+    };
+    resetAccountsCache();
+    await openNoteModalFromButton(
+      { ...env, DB: dbWithMachine, ORG_NAMES: JSON.stringify({ org_1: "E27" }), INSTABOX_KEYS: JSON.stringify({ org_1: "ibk_1" }) },
+      {
+        type: "block_actions",
+        trigger_id: "trig_btn",
+        user: { id: "U1" },
+        channel: { id: "C1" },
+        response_url: "https://hooks.slack.com/actions/resp",
+        actions: [{ action_id: "ib_note", value: JSON.stringify({ o: "org_1", m: "m_1", a: "note", n: "box-1" }) }],
+      }
+    );
+    assert.ok(openedPayload);
+    assert.equal(openedPayload.trigger_id, "trig_btn");
+    assert.equal(openedPayload.view.blocks[0].element.initial_option.value, "m_1");
+    assert.equal(openedPayload.view.blocks[1].element.initial_value, "p1");
+    assert.equal(openedPayload.view.blocks[2].element.initial_value, "purp");
+    assert.equal(openedPayload.view.blocks[3].element.initial_value, "n1");
+  } finally {
+    globalThis.fetch = origFetch;
   }
 });
