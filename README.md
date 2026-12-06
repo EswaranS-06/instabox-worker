@@ -1,1 +1,106 @@
 # instabox-worker
+
+Cloudflare Worker (`src/index.js`) that relays InstaBox webhooks to Slack and controls InstaBox machines from Slack buttons and slash commands (`/menu`, `/ssh`, `/mstatus`, `/start`, `/stop`, `/resume`, `/wake`).
+
+Per-account InstaBox API keys and webhook signing secrets are stored encrypted (AES-256-GCM) in Cloudflare D1 (`DB`), with automatic fallback to legacy environment variables (`INSTABOX_KEYS`, `ORG_NAMES`, `WHSEC_LIST`) during migration.
+
+## Required Worker Secrets
+
+Set these in Cloudflare Workers (`wrangler secret put <NAME>`):
+
+- `SLACK_URL` — Slack incoming-webhook URL
+- `SLACK_SIGNING_SECRET` — Slack app signing secret
+- `SLACK_ALLOWED_USERS` — JSON array (`["U012..."]`) or comma-separated Slack user IDs
+- `SLACK_ALLOWED_CHANNEL` — Slack channel ID where interactions are accepted
+- `ENCRYPTION_KEY` — 32-byte base64 AES-GCM key (generated via `node scripts/gen-key.mjs`)
+
+## Headless Authentication
+
+On a headless machine, authenticate `wrangler` using the `CLOUDFLARE_API_TOKEN` environment variable instead of `wrangler login`:
+
+```bash
+export CLOUDFLARE_API_TOKEN="<your-api-token>"
+```
+
+Required token permissions:
+- **Workers Scripts: Edit**
+- **D1: Edit**
+
+## Setup & Migration
+
+### 1. Create the D1 database
+
+```bash
+npx wrangler d1 create instabox-monitor
+```
+
+Copy the returned `database_id` into `wrangler.toml` (replace `REPLACE_WITH_DB_ID`). Keep your real `database_id` local or commit only if intended — never commit secrets.
+
+### 2. Apply the schema
+
+```bash
+npx wrangler d1 execute DB --remote --file=schema.sql
+```
+
+### 3. Generate and set `ENCRYPTION_KEY` (and Slack secrets)
+
+```bash
+export ENCRYPTION_KEY="$(node scripts/gen-key.mjs)"
+printf "%s" "$ENCRYPTION_KEY" | npx wrangler secret put ENCRYPTION_KEY
+```
+
+Set the remaining required secrets if not already configured:
+
+```bash
+npx wrangler secret put SLACK_URL
+npx wrangler secret put SLACK_SIGNING_SECRET
+npx wrangler secret put SLACK_ALLOWED_USERS
+npx wrangler secret put SLACK_ALLOWED_CHANNEL
+```
+
+### 4. Deploy the Worker
+
+```bash
+npx wrangler deploy
+```
+
+### 5. Migrate existing accounts into D1
+
+Create a local gitignored `accounts.local.json`:
+
+```json
+{
+  "orgs": [
+    {
+      "org": "org_example",
+      "label": "E27",
+      "apiKey": "ibk_...",
+      "whsec": "whsec_..."
+    }
+  ]
+}
+```
+
+Run the migration script with `ENCRYPTION_KEY` in your environment:
+
+```bash
+node scripts/migrate-from-env.mjs
+```
+
+To add or update a single account later without writing secrets to disk:
+
+```bash
+node scripts/add-account.mjs
+```
+
+### 6. Delete old environment variables
+
+Once D1 accounts are verified working, remove the legacy variables from the Worker:
+
+```bash
+npx wrangler secret delete INSTABOX_KEYS
+npx wrangler secret delete ORG_NAMES
+npx wrangler secret delete WHSEC_LIST
+```
+
+Delete your local `accounts.local.json` file when done.
