@@ -33,6 +33,8 @@
 
 /**
  * @typedef {Object} Env
+ * @property {any} [DB]
+ * @property {string} [ENCRYPTION_KEY]
  * @property {string} [SLACK_URL]
  * @property {string} [WHSEC_LIST]
  * @property {unknown} [ORG_NAMES]
@@ -42,6 +44,14 @@
  * @property {string} [SLACK_ALLOWED_CHANNEL]
  * @property {string} [PUBLIC_URL]
  * @property {string} [INSTABOX_API_URL]
+ */
+
+/**
+ * @typedef {Object} AccountsData
+ * @property {Record<string, string>} keys
+ * @property {Record<string, string>} orgNames
+ * @property {string[]} whsecs
+ * @property {Record<string, string>} whsecByOrg
  */
 
 /** @typedef {{ waitUntil(promise: Promise<any>): void }} Ctx */
@@ -125,6 +135,55 @@ const ORG_ID = /^org_[a-z0-9]+$/;
 
 /** @param {string} b64 */
 const b64ToBytes = (b64) => Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+
+/** @param {Uint8Array} bytes */
+function bytesToB64(bytes) {
+  let s = "";
+  for (const b of bytes) s += String.fromCharCode(b);
+  return btoa(s);
+}
+
+/**
+ * Imports a 32-byte base64 AES-GCM key from env.ENCRYPTION_KEY.
+ * @param {string} b64Key
+ * @param {KeyUsage[]} usages
+ * @returns {Promise<CryptoKey>}
+ */
+async function importAesKey(b64Key, usages) {
+  const raw = b64ToBytes(String(b64Key).trim());
+  if (raw.length !== 32) throw new Error("ENCRYPTION_KEY must decode to 32 bytes");
+  return crypto.subtle.importKey("raw", raw, { name: "AES-GCM" }, false, usages);
+}
+
+/**
+ * Encrypts plaintext with AES-GCM and a random 12-byte IV ("iv:ciphertext" in base64).
+ * @param {string} plaintext
+ * @param {string | CryptoKey} keyOrB64
+ * @returns {Promise<string>}
+ */
+async function encryptSecret(plaintext, keyOrB64) {
+  const key = typeof keyOrB64 === "string" ? await importAesKey(keyOrB64, ["encrypt"]) : keyOrB64;
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, new TextEncoder().encode(plaintext));
+  return `${bytesToB64(iv)}:${bytesToB64(new Uint8Array(ct))}`;
+}
+
+/**
+ * Decrypts a value formatted as base64 "iv:ciphertext" using AES-GCM.
+ * @param {string} encValue
+ * @param {string | CryptoKey} keyOrB64
+ * @returns {Promise<string>}
+ */
+async function decryptSecret(encValue, keyOrB64) {
+  const parts = String(encValue).split(":");
+  if (parts.length !== 2) throw new Error("invalid encrypted secret format");
+  const iv = b64ToBytes(parts[0]);
+  if (iv.length !== 12) throw new Error("invalid IV length");
+  const ct = b64ToBytes(parts[1]);
+  const key = typeof keyOrB64 === "string" ? await importAesKey(keyOrB64, ["decrypt"]) : keyOrB64;
+  const pt = await crypto.subtle.decrypt({ name: "AES-GCM", iv }, key, ct);
+  return new TextDecoder().decode(pt);
+}
 
 /** @param {ArrayBuffer} buf */
 const toHex = (buf) => Array.from(new Uint8Array(buf), (b) => b.toString(16).padStart(2, "0")).join("");
@@ -264,10 +323,96 @@ function parseList(value) {
   return text.split(",").map((s) => s.trim()).filter(Boolean);
 }
 
+const ACCOUNTS_CACHE_TTL_MS = 60_000;
+/** @type {{ expiresAt: number, data: AccountsData } | null} */
+let accountsCache = null;
+
+/**
+ * Fallback to legacy env vars (INSTABOX_KEYS, ORG_NAMES, WHSEC_LIST).
+ * @param {Env} env @returns {AccountsData}
+ */
+function fallbackAccounts(env) {
+  return {
+    keys: parseMap(env.INSTABOX_KEYS),
+    orgNames: parseMap(env.ORG_NAMES),
+    whsecs: parseList(env.WHSEC_LIST),
+    whsecByOrg: {},
+  };
+}
+
+/**
+ * Loads enabled accounts from D1, decrypts secrets, and caches for 60s.
+ * Falls back to legacy env vars if D1 is unavailable or returns no rows.
+ * @param {Env} env @returns {Promise<AccountsData>}
+ */
+async function loadAccounts(env) {
+  const now = Date.now();
+  if (accountsCache && now < accountsCache.expiresAt) return accountsCache.data;
+
+  if (env.DB) {
+    try {
+      const { results } = await env.DB.prepare(
+        "SELECT org_id, label, api_key_enc, whsec_enc FROM accounts WHERE enabled = 1 ORDER BY sort_order ASC, label ASC"
+      ).all();
+
+      if (Array.isArray(results) && results.length > 0) {
+        const aesKey = env.ENCRYPTION_KEY ? await importAesKey(env.ENCRYPTION_KEY, ["decrypt"]) : null;
+        if (!aesKey) console.error("ENCRYPTION_KEY is not set; cannot decrypt D1 secrets");
+
+        /** @type {Record<string, string>} */
+        const keys = {};
+        /** @type {Record<string, string>} */
+        const orgNames = {};
+        /** @type {string[]} */
+        const whsecs = [];
+        /** @type {Record<string, string>} */
+        const whsecByOrg = {};
+
+        for (const row of results) {
+          const orgId = String(row.org_id ?? "").trim();
+          if (!orgId) continue;
+          orgNames[orgId] = String(row.label ?? orgId).trim();
+
+          if (row.api_key_enc && aesKey) {
+            try {
+              const apiKey = (await decryptSecret(row.api_key_enc, aesKey)).trim();
+              if (apiKey) keys[orgId] = apiKey;
+            } catch {
+              console.error(`failed to decrypt api_key_enc for ${orgId}`);
+            }
+          }
+
+          if (row.whsec_enc && aesKey) {
+            try {
+              const whsec = (await decryptSecret(row.whsec_enc, aesKey)).trim();
+              if (whsec) {
+                whsecByOrg[orgId] = whsec;
+                if (!whsecs.includes(whsec)) whsecs.push(whsec);
+              }
+            } catch {
+              console.error(`failed to decrypt whsec_enc for ${orgId}`);
+            }
+          }
+        }
+
+        const data = { keys, orgNames, whsecs, whsecByOrg };
+        accountsCache = { expiresAt: now + ACCOUNTS_CACHE_TTL_MS, data };
+        return data;
+      }
+    } catch (err) {
+      console.error("D1 loadAccounts failed, falling back to env:", String(err));
+    }
+  }
+
+  const data = fallbackAccounts(env);
+  accountsCache = { expiresAt: now + ACCOUNTS_CACHE_TTL_MS, data };
+  return data;
+}
+
 /** mapped -> label, unmapped -> the raw org id (so you can copy it into ORG_NAMES)
- * @param {Env} env @param {string|undefined} orgId */
-const accountLabel = (env, orgId) => {
-  const name = parseMap(env.ORG_NAMES)[orgId ?? ""];
+ * @param {Record<string, string>} orgNames @param {string|undefined} orgId */
+const accountLabel = (orgNames, orgId) => {
+  const name = orgNames[orgId ?? ""];
   return name ? name.toUpperCase() : (orgId ?? "unknown org"); // unmapped: raw id, so it can be copied
 };
 
@@ -310,9 +455,10 @@ function findError(d, obj) {
 /**
  * @param {any} ev  parsed InstaBox event
  * @param {Env} env
+ * @param {AccountsData} accounts
  * @returns {View}
  */
-function buildView(ev, env) {
+function buildView(ev, env, accounts) {
   const type = String(ev.type ?? "");
   const meta = metaFor(type);
   const d = ev.data ?? {};
@@ -320,7 +466,7 @@ function buildView(ev, env) {
   const isTest = meta.kind === "test";
   const obj = (isSnapshot ? d.snapshot : d.sandbox) ?? {};
   const name = obj.name ?? obj.id ?? "unknown";
-  const account = accountLabel(env, ev.orgId);
+  const account = accountLabel(accounts.orgNames, ev.orgId);
 
   /** @type {any[]} */
   const fields = [];
@@ -376,7 +522,7 @@ function buildView(ev, env) {
   }
 
   // action buttons (only when the account has a key and the click handler is set up)
-  const buttons = buildActionsBlock(env, ev.orgId, obj.id, name, account, actionNamesFor(type, d));
+  const buttons = buildActionsBlock(env, accounts, ev.orgId, obj.id, name, account, actionNamesFor(type, d));
   if (buttons) body.push(buttons);
 
   return {
@@ -504,15 +650,15 @@ function actionNamesFor(type, d) {
 /**
  * Returns an `actions` block, or null when buttons must not be shown
  * (no key for this account, click handler not configured, missing ids).
- * @param {Env} env @param {unknown} orgId @param {unknown} sandboxId
+ * @param {Env} env @param {AccountsData} accounts @param {unknown} orgId @param {unknown} sandboxId
  * @param {unknown} sandboxName @param {string} account @param {string[]} names
  */
-function buildActionsBlock(env, orgId, sandboxId, sandboxName, account, names) {
+function buildActionsBlock(env, accounts, orgId, sandboxId, sandboxName, account, names) {
   if (names.length === 0) return null;
   if (typeof orgId !== "string" || typeof sandboxId !== "string") return null;
   if (!ORG_ID.test(orgId) || !MACHINE_ID.test(sandboxId)) return null;
   if (!env.SLACK_SIGNING_SECRET) return null;
-  if (!parseMap(env.INSTABOX_KEYS)[orgId]) return null;
+  if (!accounts.keys[orgId]) return null;
 
   const label = String(sandboxName ?? sandboxId);
   const elements = names.map((name) => {
@@ -743,9 +889,10 @@ async function runCardAction(env, payload, base) {
     return replyToSlack(responseUrl, "ephemeral", "This button is damaged. Wait for a fresh alert card.");
   }
 
-  const account = accountLabel(env, orgId);
+  const accounts = await loadAccounts(env);
+  const account = accountLabel(accounts.orgNames, orgId);
   const verb = CARD_ACTIONS[action].label;
-  const key = parseMap(env.INSTABOX_KEYS)[orgId];
+  const key = accounts.keys[orgId];
   if (!key) {
     return replyToSlack(responseUrl, "ephemeral", `${verb} on ${account} not possible: no API key is stored for this account.`);
   }
@@ -783,12 +930,11 @@ async function runCardAction(env, payload, base) {
 // ---- 9b. the /menu control panel (pick accounts, then act) ----
 
 /** accounts that have an API key: CAPS names in ACCOUNT_ORDER
- * @param {Env} env @returns {{ orgId: string, label: string }[]} */
-function menuAccounts(env) {
-  const keys = parseMap(env.INSTABOX_KEYS);
-  const accounts = Object.entries(keys)
+ * @param {AccountsData} accountsData @returns {{ orgId: string, label: string }[]} */
+function menuAccounts(accountsData) {
+  const accounts = Object.entries(accountsData.keys)
     .filter(([orgId, key]) => key && ORG_ID.test(orgId))
-    .map(([orgId]) => ({ orgId, label: accountLabel(env, orgId) }));
+    .map(([orgId]) => ({ orgId, label: accountLabel(accountsData.orgNames, orgId) }));
   /** @param {string} label */
   const rank = (label) => { const i = ACCOUNT_ORDER.indexOf(label); return i < 0 ? ACCOUNT_ORDER.length : i; };
   return accounts.map((a, i) => ({ a, i })).sort((x, y) => rank(x.a.label) - rank(y.a.label) || x.i - y.i).map(({ a }) => a);
@@ -809,15 +955,15 @@ const STOP_CONFIRM = {
   deny: { type: "plain_text", text: "Cancel" },
 };
 
-/** the tick-boxes with the machine names @param {Env} env */
-const accountPicker = (env) => ({
+/** the tick-boxes with the machine names @param {AccountsData} accountsData */
+const accountPicker = (accountsData) => ({
   type: "actions",
   block_id: MENU_BLOCK_ID,
   elements: [
     {
       type: "checkboxes",
       action_id: PICK_ACTION_ID,
-      options: menuAccounts(env).slice(0, MAX_MENU_ACCOUNTS).map((a) => ({ text: { type: "plain_text", text: cut(a.label, 75) }, value: a.orgId })),
+      options: menuAccounts(accountsData).slice(0, MAX_MENU_ACCOUNTS).map((a) => ({ text: { type: "plain_text", text: cut(a.label, 75) }, value: a.orgId })),
     },
   ],
 });
@@ -836,9 +982,9 @@ const COMMAND_PANELS = {
   "/wake":    { title: "Wake machines", hint: "Pick the machines to wake.", buttons: [{ id: "wake", label: "Wake", style: "primary" }] },
 };
 
-/** @param {Env} env @param {string} command @returns {any[]|null} */
-function buildCommandPanel(env, command) {
-  if (command === "/menu") return buildMenuBlocks(env);
+/** @param {AccountsData} accountsData @param {string} command @returns {any[]|null} */
+function buildCommandPanel(accountsData, command) {
+  if (command === "/menu") return buildMenuBlocks(accountsData);
   const panel = COMMAND_PANELS[command];
   if (!panel) return null;
   /** @type {any[]} */
@@ -863,7 +1009,7 @@ function buildCommandPanel(env, command) {
       ],
     });
   }
-  blocks.push(accountPicker(env));
+  blocks.push(accountPicker(accountsData));
   blocks.push({
     type: "actions",
     block_id: "ib_panel_go",
@@ -873,12 +1019,12 @@ function buildCommandPanel(env, command) {
 }
 
 /** The panel shown by /menu (plain blocks, only Slack-documented types).
- * @param {Env} env */
-function buildMenuBlocks(env) {
+ * @param {AccountsData} accountsData */
+function buildMenuBlocks(accountsData) {
   return [
     { type: "header", text: { type: "plain_text", text: "InstaBox control" } },
     { type: "section", text: { type: "mrkdwn", text: "Tick one or more accounts, then press an action." } },
-    accountPicker(env),
+    accountPicker(accountsData),
     {
       type: "actions",
       block_id: "ib_menu_power",
@@ -1051,8 +1197,9 @@ async function runMenuAction(env, payload, requestedOp, base) {
   if (denied) return replyToSlack(responseUrl, "ephemeral", denied);
   if (!(op in MENU_VERBS) && !ACTIONS[op]) return replyToSlack(responseUrl, "ephemeral", "Unknown button.");
 
-  const keys = parseMap(env.INSTABOX_KEYS);
-  const accounts = menuAccounts(env);
+  const accountsData = await loadAccounts(env);
+  const keys = accountsData.keys;
+  const accounts = menuAccounts(accountsData);
   const picked = op === "all" ? accounts.map((a) => a.orgId) : pickedOrgs(payload);
   const chosen = accounts.filter((a) => picked.includes(a.orgId));
   if (chosen.length === 0) return replyToSlack(responseUrl, "ephemeral", "Tick at least one account first.");
@@ -1087,14 +1234,15 @@ async function runMenuAction(env, payload, requestedOp, base) {
 
 /** /menu slash command: reply (within 3 s) with the panel, visible only to the caller.
  * 
- * @param {URLSearchParams} form @param {Env} env @returns {Response} */
-function handleSlashCommand(form, env) {
+ * @param {URLSearchParams} form @param {Env} env @returns {Promise<Response>} */
+async function handleSlashCommand(form, env) {
   /** @param {any} body */
   const json = (body) => new Response(JSON.stringify(body), { headers: { "content-type": "application/json" } });
   const denied = authorize(env, form.get("user_id") ?? "", form.get("channel_id") ?? "");
   if (denied) return json({ response_type: "ephemeral", text: denied });
-  if (menuAccounts(env).length === 0) return json({ response_type: "ephemeral", text: "No account has an API key stored yet (INSTABOX_KEYS)." });
-  const blocks = buildCommandPanel(env, String(form.get("command") ?? ""));
+  const accountsData = await loadAccounts(env);
+  if (menuAccounts(accountsData).length === 0) return json({ response_type: "ephemeral", text: "No account has an API key stored yet (INSTABOX_KEYS)." });
+  const blocks = buildCommandPanel(accountsData, String(form.get("command") ?? ""));
   if (!blocks) return json({ response_type: "ephemeral", text: "Unknown command." });
   return json({ response_type: "ephemeral", text: "InstaBox control", blocks });
 }
@@ -1112,7 +1260,7 @@ async function handleSlackInteraction(req, env, ctx) {
   }
 
   const form = new URLSearchParams(raw);
-  if (form.has("command")) return handleSlashCommand(form, env);
+  if (form.has("command")) return await handleSlashCommand(form, env);
 
   /** @type {any} */
   let payload;
@@ -1146,26 +1294,32 @@ async function postToSlack(url, payload) {
 /** InstaBox webhook -> Slack alert card
  * @param {Request} req @param {Env} env @param {URL} url @returns {Promise<Response>} */
 async function handleInstaboxWebhook(req, env, url) {
-  if (!env.SLACK_URL || !env.WHSEC_LIST) return new Response("worker not configured", { status: 500 });
+  if (!env.SLACK_URL) return new Response("worker not configured", { status: 500 });
 
-  // 1) authenticate
+  // 1) parse body first to read orgId, then verify signature
   const body = await req.text();
-  const secrets = parseList(env.WHSEC_LIST);
-  if (!(await isValidSignature(body, req.headers, secrets))) {
-    return new Response("bad signature", { status: 401 });
-  }
-
-  // 2) parse
   /** @type {any} */
-  let event;
+  let event = null;
   try {
     event = JSON.parse(body);
   } catch {
+    // leave null; signature check below tries all secrets and rejects invalid requests
+  }
+
+  const accounts = await loadAccounts(env);
+  const orgSecret = typeof event?.orgId === "string" ? accounts.whsecByOrg[event.orgId] : "";
+  const secrets = orgSecret ? [orgSecret] : accounts.whsecs;
+  if (secrets.length === 0) return new Response("worker not configured", { status: 500 });
+
+  if (!(await isValidSignature(body, req.headers, secrets))) {
+    return new Response("bad signature", { status: 401 });
+  }
+  if (!event || typeof event !== "object") {
     return new Response("bad json", { status: 400 });
   }
 
-  // 3) build + send (container card first, classic blocks if Slack refuses it)
-  const view = buildView(event, env);
+  // 2) build + send (container card first, classic blocks if Slack refuses it)
+  const view = buildView(event, env, accounts);
   const iconBase = (env.PUBLIC_URL ?? url.origin).replace(/\/$/, "");
 
   // incoming webhook: container card first, classic blocks if Slack refuses it
