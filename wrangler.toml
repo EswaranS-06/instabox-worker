@@ -6,4 +6,4 @@ keep_vars = true
 [[d1_databases]]
 binding = "DB"
 database_name = "instabox-monitor"
-database_id = "74ccf7b7-4f6a-4deb-8947-f494f381f48c"
+database_id = "eea6099e-1af7-43c8-ba56-0313f15fb9da"
