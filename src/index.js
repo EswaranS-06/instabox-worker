@@ -341,39 +341,42 @@ function fallbackAccounts(env) {
 }
 
 /**
- * Loads enabled accounts from D1, decrypts secrets, and caches for 60s.
- * Falls back to legacy env vars if D1 is unavailable or returns no rows.
+ * Loads accounts by merging legacy env vars with D1 rows (D1 wins; enabled = 0 removes).
+ * Caches the merged result in memory for 60s. Never throws on D1/key errors.
  * @param {Env} env @returns {Promise<AccountsData>}
  */
 async function loadAccounts(env) {
   const now = Date.now();
   if (accountsCache && now < accountsCache.expiresAt) return accountsCache.data;
 
-  if (env.DB) {
+  const base = fallbackAccounts(env);
+  const keys = { ...base.keys };
+  const orgNames = { ...base.orgNames };
+  /** @type {Record<string, string>} */
+  const whsecByOrg = { ...base.whsecByOrg };
+
+  if (env.DB && env.ENCRYPTION_KEY) {
     try {
+      const aesKey = await importAesKey(env.ENCRYPTION_KEY, ["decrypt"]);
       const { results } = await env.DB.prepare(
-        "SELECT org_id, label, api_key_enc, whsec_enc FROM accounts WHERE enabled = 1 ORDER BY sort_order ASC, label ASC"
+        "SELECT org_id, label, enabled, api_key_enc, whsec_enc FROM accounts ORDER BY sort_order ASC, label ASC"
       ).all();
 
-      if (Array.isArray(results) && results.length > 0) {
-        const aesKey = env.ENCRYPTION_KEY ? await importAesKey(env.ENCRYPTION_KEY, ["decrypt"]) : null;
-        if (!aesKey) console.error("ENCRYPTION_KEY is not set; cannot decrypt D1 secrets");
-
-        /** @type {Record<string, string>} */
-        const keys = {};
-        /** @type {Record<string, string>} */
-        const orgNames = {};
-        /** @type {string[]} */
-        const whsecs = [];
-        /** @type {Record<string, string>} */
-        const whsecByOrg = {};
-
+      if (Array.isArray(results)) {
         for (const row of results) {
           const orgId = String(row.org_id ?? "").trim();
           if (!orgId) continue;
+
+          if (Number(row.enabled) === 0) {
+            delete keys[orgId];
+            delete orgNames[orgId];
+            delete whsecByOrg[orgId];
+            continue;
+          }
+
           orgNames[orgId] = String(row.label ?? orgId).trim();
 
-          if (row.api_key_enc && aesKey) {
+          if (row.api_key_enc) {
             try {
               const apiKey = (await decryptSecret(row.api_key_enc, aesKey)).trim();
               if (apiKey) keys[orgId] = apiKey;
@@ -382,29 +385,29 @@ async function loadAccounts(env) {
             }
           }
 
-          if (row.whsec_enc && aesKey) {
+          if (row.whsec_enc) {
             try {
               const whsec = (await decryptSecret(row.whsec_enc, aesKey)).trim();
-              if (whsec) {
-                whsecByOrg[orgId] = whsec;
-                if (!whsecs.includes(whsec)) whsecs.push(whsec);
-              }
+              if (whsec) whsecByOrg[orgId] = whsec;
             } catch {
               console.error(`failed to decrypt whsec_enc for ${orgId}`);
             }
           }
         }
-
-        const data = { keys, orgNames, whsecs, whsecByOrg };
-        accountsCache = { expiresAt: now + ACCOUNTS_CACHE_TTL_MS, data };
-        return data;
       }
     } catch (err) {
-      console.error("D1 loadAccounts failed, falling back to env:", String(err));
+      console.error("D1 loadAccounts failed, using env-only data:", String(err));
+      accountsCache = { expiresAt: now + ACCOUNTS_CACHE_TTL_MS, data: base };
+      return base;
     }
+  } else if (env.DB && !env.ENCRYPTION_KEY) {
+    console.error("ENCRYPTION_KEY is not set; using env-only data");
+    accountsCache = { expiresAt: now + ACCOUNTS_CACHE_TTL_MS, data: base };
+    return base;
   }
 
-  const data = fallbackAccounts(env);
+  const whsecs = Array.from(new Set([...base.whsecs, ...Object.values(whsecByOrg)]));
+  const data = { keys, orgNames, whsecs, whsecByOrg };
   accountsCache = { expiresAt: now + ACCOUNTS_CACHE_TTL_MS, data };
   return data;
 }
@@ -1241,7 +1244,7 @@ async function handleSlashCommand(form, env) {
   const denied = authorize(env, form.get("user_id") ?? "", form.get("channel_id") ?? "");
   if (denied) return json({ response_type: "ephemeral", text: denied });
   const accountsData = await loadAccounts(env);
-  if (menuAccounts(accountsData).length === 0) return json({ response_type: "ephemeral", text: "No account has an API key stored yet (INSTABOX_KEYS)." });
+  if (menuAccounts(accountsData).length === 0) return json({ response_type: "ephemeral", text: "No account has an API key stored yet. Add one with scripts/add-account.mjs." });
   const blocks = buildCommandPanel(accountsData, String(form.get("command") ?? ""));
   if (!blocks) return json({ response_type: "ephemeral", text: "Unknown command." });
   return json({ response_type: "ephemeral", text: "InstaBox control", blocks });

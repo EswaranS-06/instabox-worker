@@ -1,8 +1,9 @@
 name = "instabox-monitor"
 main = "src/index.js"
 compatibility_date = "2026-01-01"
+keep_vars = true
 
 [[d1_databases]]
 binding = "DB"
 database_name = "instabox-monitor"
-database_id = "REPLACE_WITH_DB_ID"
+database_id = "74ccf7b7-4f6a-4deb-8947-f494f381f48c"

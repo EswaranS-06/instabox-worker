@@ -2,7 +2,9 @@
 
 Cloudflare Worker (`src/index.js`) that relays InstaBox webhooks to Slack and controls InstaBox machines from Slack buttons and slash commands (`/menu`, `/ssh`, `/mstatus`, `/start`, `/stop`, `/resume`, `/wake`).
 
-Per-account InstaBox API keys and webhook signing secrets are stored encrypted (AES-256-GCM) in Cloudflare D1 (`DB`), with automatic fallback to legacy environment variables (`INSTABOX_KEYS`, `ORG_NAMES`, `WHSEC_LIST`) during migration.
+Per-account InstaBox API keys and webhook signing secrets are stored encrypted (AES-256-GCM) in Cloudflare D1 (`DB`), merged with legacy environment variables (`INSTABOX_KEYS`, `ORG_NAMES`, `WHSEC_LIST`) so unmigrated accounts keep working per account until each account is migrated to D1.
+
+`wrangler.toml` sets `keep_vars = true` so `wrangler deploy` does not delete plain-text variables configured in the Cloudflare dashboard.
 
 ## Required Worker Secrets
 
@@ -16,10 +18,11 @@ Set these in Cloudflare Workers (`wrangler secret put <NAME>`):
 
 ## Headless Authentication
 
-On a headless machine, authenticate `wrangler` using the `CLOUDFLARE_API_TOKEN` environment variable instead of `wrangler login`:
+On a headless machine, authenticate `wrangler` using the `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` environment variables instead of `wrangler login`:
 
 ```bash
 export CLOUDFLARE_API_TOKEN="<your-api-token>"
+export CLOUDFLARE_ACCOUNT_ID="<your-account-id>"
 ```
 
 Required token permissions:
@@ -44,6 +47,8 @@ npx wrangler d1 execute DB --remote --file=schema.sql
 
 ### 3. Generate and set `ENCRYPTION_KEY` (and Slack secrets)
 
+> **Important:** Back up `ENCRYPTION_KEY` securely (e.g., in a password manager). Cloudflare Workers secrets cannot be read back once set, and you will need the same key to add or migrate accounts later.
+
 ```bash
 export ENCRYPTION_KEY="$(node scripts/gen-key.mjs)"
 printf "%s" "$ENCRYPTION_KEY" | npx wrangler secret put ENCRYPTION_KEY
@@ -66,7 +71,7 @@ npx wrangler deploy
 
 ### 5. Migrate existing accounts into D1
 
-Create a local gitignored `accounts.local.json`:
+Create a local gitignored `accounts.local.json` (each org needs its own `whsec` value):
 
 ```json
 {
