@@ -1009,27 +1009,40 @@ function authorize(env, userId, channelId) {
 /**
  * One InstaBox API call.
  * @param {Env} env @param {string} key @param {string} method @param {string} path
- * @param {{ body?: unknown, idem?: string }} [opts]
+ * @param {{ body?: unknown, idem?: string, confirmDelete?: string, timeoutMs?: number }} [opts]
  */
 async function instabox(env, key, method, path, opts = {}) {
   const base = (env.INSTABOX_API_URL ?? DEFAULT_API_URL).replace(/\/$/, "");
   /** @type {Record<string, string>} */
   const headers = { "X-API-Key": key };
   if (opts.idem) headers["Idempotency-Key"] = opts.idem;
+  if (opts.confirmDelete !== undefined) headers["X-Confirm-Delete"] = opts.confirmDelete;
   if (opts.body !== undefined) headers["content-type"] = "application/json";
-  const res = await fetch(`${base}${path}`, {
-    method,
-    headers,
-    body: opts.body === undefined ? undefined : JSON.stringify(opts.body),
-  });
-  /** @type {any} */
-  let data = null;
+  const controller = opts.timeoutMs ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), opts.timeoutMs) : null;
   try {
-    data = await res.json();
-  } catch {
-    // empty or non-JSON body
+    const res = await fetch(`${base}${path}`, {
+      method,
+      headers,
+      body: opts.body === undefined ? undefined : JSON.stringify(opts.body),
+      signal: controller ? controller.signal : undefined,
+    });
+    /** @type {any} */
+    let data = null;
+    try {
+      data = await res.json();
+    } catch {
+      // empty or non-JSON body
+    }
+    return { ok: res.status >= 200 && res.status < 300, status: res.status, data, retryAfter: res.headers.get("retry-after"), timedOut: false };
+  } catch (err) {
+    if (opts.timeoutMs && /** @type {any} */ (err)?.name === "AbortError") {
+      return { ok: false, status: 0, data: null, retryAfter: null, timedOut: true };
+    }
+    throw err;
+  } finally {
+    if (timer) clearTimeout(timer);
   }
-  return { ok: res.status >= 200 && res.status < 300, status: res.status, data, retryAfter: res.headers.get("retry-after") };
 }
 
 /** @param {Env} env @param {string} key @param {string} machineId @param {string} action @param {string} idempotencyKey */
@@ -1041,15 +1054,21 @@ const issueSshToken = (env, key, machineId, userId, ttlSeconds) =>
   instabox(env, key, "POST", `/v1/machines/${machineId}/ssh-tokens`, { body: { name: `slack-${userId}`.slice(0, 100), ttlSeconds } });
 
 /** Plain-words explanation of an InstaBox error.
- * @param {string} verb @param {string} account @param {number} status @param {any} data @param {string|null} retryAfter */
-function explainFailure(verb, account, status, data, retryAfter) {
+ * @param {string} verb @param {string} account @param {number} status @param {any} data @param {string|null} retryAfter @param {string|null} [neededScope] */
+function explainFailure(verb, account, status, data, retryAfter, neededScope = null) {
   const code = String(data?.code ?? data?.error?.code ?? "");
   const wait = Number(data?.retryAfterSeconds ?? data?.error?.retryAfterSeconds ?? retryAfter ?? 0);
   const waitText = wait > 0 ? ` Try again in about ${wait}s.` : "";
 
   if (status === 401) return `${verb} on ${account} failed: the API key was rejected (${code || "invalid, expired or revoked"}). Create a new key for this account.`;
-  if (status === 403) return `${verb} on ${account} failed: the key lacks a needed scope (${code || "missing_scope"}).`;
+  if (status === 403) {
+    return neededScope
+      ? `${verb} on ${account} failed: the key lacks scope ${neededScope} (${code || "missing_scope"}).`
+      : `${verb} on ${account} failed: the key lacks a needed scope (${code || "missing_scope"}).`;
+  }
   if (status === 404) return `${verb} on ${account} failed: not found (deleted, or the key belongs to another account).`;
+  if (code === "delete_confirmation_required") return `${verb} on ${account} refused: X-Confirm-Delete confirmation did not match.`;
+  if (code === "spec_not_allowed") return `${verb} on ${account} refused: size or disk spec is not allowed on this plan.`;
   if (code === "machine_cooldown") return `${verb} on ${account} refused: the machine is cooling down after its max-run pause.${waitText}`;
   if (code === "operation_conflict") return `${verb} on ${account} refused: another action is already running on this machine.`;
   if (code === "machine_not_running") return `${verb} on ${account} refused: the machine is not running.`;
@@ -1933,6 +1952,640 @@ async function refreshMachines(env, accountsData, responseUrl) {
   });
 }
 
+const SNAP_STEP1_CALLBACK_ID = "ib_snap_step1";
+const SNAP_SAVE_CALLBACK_ID = "ib_snap_save";
+const SNAP_DELETE_CALLBACK_ID = "ib_snap_delete";
+const SNAP_BLOCK_ACCOUNT = "ib_snap_account";
+const SNAP_BLOCK_ACTION = "ib_snap_action";
+const SNAP_BLOCK_NAME = "ib_snap_name";
+const SNAP_BLOCK_DESC = "ib_snap_desc";
+const SNAP_BLOCK_PICK = "ib_snap_pick";
+const SNAP_BLOCK_CONFIRM = "ib_snap_confirm";
+const SNAPSHOT_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const MAX_SNAP_NAME_LEN = 128;
+const MAX_SNAP_DESC_LEN = 300;
+const API_MODAL_TIMEOUT_MS = 2500;
+
+/**
+ * Writes an audit row to D1 actions_log. Never throws or logs secrets.
+ * @param {Env} env
+ * @param {{ userId: string, action: string, orgId?: string | null, machineId?: string | null, target?: string | null, ok: boolean, detail?: string | null }} entry
+ */
+async function logAction(env, { userId, action, orgId = null, machineId = null, target = null, ok, detail = null }) {
+  if (!env.DB) return;
+  try {
+    await env.DB.prepare(
+      `INSERT INTO actions_log (ts, user_id, action, org_id, machine_id, target, ok, detail)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    ).bind(
+      new Date().toISOString(),
+      String(userId ?? ""),
+      String(action ?? ""),
+      orgId ?? null,
+      machineId ?? null,
+      target ?? null,
+      ok ? 1 : 0,
+      detail ? String(detail).slice(0, 500) : null
+    ).run();
+  } catch (err) {
+    console.error("logAction failed:", String(err));
+  }
+}
+
+/**
+ * Parses `private_metadata` JSON safely.
+ * @param {any} payload @returns {Record<string, any>}
+ */
+function parseViewMeta(payload) {
+  try {
+    const parsed = JSON.parse(String(payload?.view?.private_metadata ?? "{}"));
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * Generates default snapshot name `<label>-YYYYMMDD-HHMM` valid against InstaBox rules.
+ * @param {string} label @param {Date} [date] @returns {string}
+ */
+function defaultSnapshotName(label, date = new Date()) {
+  const clean = String(label ?? "").trim().replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^[^A-Za-z0-9]+/, "").replace(/-+$/, "");
+  const safeBase = !clean || clean.startsWith("sn_") || clean.startsWith("im_") ? `box-${clean || "snap"}` : clean;
+  const stamp = date.toISOString().slice(0, 16).replace(/[-:T]/g, "").replace(/^(\d{8})(\d{4})$/, "$1-$2");
+  return `${safeBase.slice(0, 80)}-${stamp}`;
+}
+
+/**
+ * Validates a snapshot name against InstaBox API rules:
+ * 1-128 chars [A-Za-z0-9._-], starts with letter or digit, must not start with sn_ or im_.
+ * @param {unknown} raw @returns {string | null}
+ */
+function validateSnapshotName(raw) {
+  const name = String(raw ?? "").trim();
+  if (!name) return "Snapshot name is required.";
+  if (name.length > MAX_SNAP_NAME_LEN) return `Snapshot name must be ${MAX_SNAP_NAME_LEN} characters or fewer.`;
+  if (!SNAPSHOT_NAME_RE.test(name)) return "Use 1-128 chars [A-Za-z0-9._-], starting with a letter or digit.";
+  if (name.startsWith("sn_") || name.startsWith("im_")) return "Snapshot name must not start with sn_ or im_.";
+  return null;
+}
+
+/**
+ * Formats snapshot quota usage from GET /v1/usage.
+ * @param {any} usage
+ * @returns {{ used: number | null, max: number, unlimited: boolean, atLimit: boolean, text: string }}
+ */
+function formatSnapUsage(usage) {
+  if (!usage || typeof usage !== "object" || typeof usage.snapshots !== "number") {
+    return { used: null, max: 5, unlimited: false, atLimit: false, text: "usage unavailable" };
+  }
+  const used = Number(usage.snapshots);
+  const unlimitedList = Array.isArray(usage.limits?.unlimited) ? usage.limits.unlimited : [];
+  const unlimited = unlimitedList.includes("maxSnapshots");
+  const rawMax = usage.limits?.maxSnapshots;
+  const max = typeof rawMax === "number" ? rawMax : 5;
+  if (unlimited) {
+    return { used, max: 0, unlimited: true, atLimit: false, text: `${used} used (unlimited)` };
+  }
+  return { used, max, unlimited: false, atLimit: used >= max, text: `${used}/${max} used` };
+}
+
+/**
+ * Pure builder for /snap Modal 1 (account dropdown + Save/Delete radio).
+ * @param {{ channelId: string, accounts: { orgId: string, label: string }[] }} opts
+ */
+function buildSnapStep1Modal({ channelId, accounts }) {
+  const private_metadata = cut(JSON.stringify({ channel_id: String(channelId ?? "") }), MAX_PRIVATE_METADATA);
+  const options = (accounts ?? []).slice(0, MAX_MODAL_OPTIONS).map((a) => ({
+    text: { type: "plain_text", text: cut(a.label, MAX_OPTION_TEXT) },
+    value: a.orgId,
+  }));
+
+  if (options.length === 0) {
+    return {
+      type: "modal",
+      callback_id: SNAP_STEP1_CALLBACK_ID,
+      title: { type: "plain_text", text: "Snapshots" },
+      close: { type: "plain_text", text: "Cancel" },
+      private_metadata,
+      blocks: [
+        { type: "section", text: { type: "mrkdwn", text: "No accounts with API keys are configured." } },
+      ],
+    };
+  }
+
+  const saveOpt = { text: { type: "plain_text", text: "Save snapshot" }, value: "save" };
+  const deleteOpt = { text: { type: "plain_text", text: "Delete snapshot" }, value: "delete" };
+
+  return {
+    type: "modal",
+    callback_id: SNAP_STEP1_CALLBACK_ID,
+    title: { type: "plain_text", text: "Snapshots" },
+    submit: { type: "plain_text", text: "Next" },
+    close: { type: "plain_text", text: "Cancel" },
+    private_metadata,
+    blocks: [
+      {
+        type: "input",
+        block_id: SNAP_BLOCK_ACCOUNT,
+        label: { type: "plain_text", text: "Account" },
+        element: {
+          type: "static_select",
+          action_id: "org_id",
+          placeholder: { type: "plain_text", text: "Select an account" },
+          options,
+        },
+      },
+      {
+        type: "input",
+        block_id: SNAP_BLOCK_ACTION,
+        label: { type: "plain_text", text: "Action" },
+        element: {
+          type: "radio_buttons",
+          action_id: "action",
+          initial_option: saveOpt,
+          options: [saveOpt, deleteOpt],
+        },
+      },
+    ],
+  };
+}
+
+/**
+ * Pure builder for /snap Step 2 (Save snapshot).
+ * @param {{ channelId: string, orgId: string, account: string, machineId: string, machineName: string, machineState?: string, usage?: any, defaultName?: string }} opts
+ */
+function buildSnapSaveModal({ channelId, orgId, account, machineId, machineName, machineState = "", usage = null, defaultName }) {
+  const usageInfo = formatSnapUsage(usage);
+  const private_metadata = cut(
+    JSON.stringify({ channel_id: String(channelId ?? ""), org_id: orgId, machine_id: machineId, machine_name: machineName }),
+    MAX_PRIVATE_METADATA
+  );
+  const stateTag = machineState ? ` (${esc(machineState)})` : "";
+  const headerText = cut(
+    `*Account:* ${esc(account)} · \`${safeCode(machineName)}\`${stateTag}\n*Snapshots:* ${esc(usageInfo.text)}`,
+    MAX_TEXT
+  );
+
+  if (usageInfo.atLimit) {
+    return {
+      type: "modal",
+      callback_id: SNAP_SAVE_CALLBACK_ID,
+      title: { type: "plain_text", text: "Save snapshot" },
+      close: { type: "plain_text", text: "Close" },
+      private_metadata,
+      blocks: [
+        { type: "section", text: { type: "mrkdwn", text: headerText } },
+        {
+          type: "section",
+          text: {
+            type: "mrkdwn",
+            text: `:warning: Snapshot limit reached (${esc(usageInfo.text)}). Run \`/snap\` and choose *Delete snapshot* to free a slot first.`,
+          },
+        },
+      ],
+    };
+  }
+
+  const initialName = cut(defaultName || defaultSnapshotName(account), MAX_SNAP_NAME_LEN);
+  return {
+    type: "modal",
+    callback_id: SNAP_SAVE_CALLBACK_ID,
+    title: { type: "plain_text", text: "Save snapshot" },
+    submit: { type: "plain_text", text: "Save" },
+    close: { type: "plain_text", text: "Cancel" },
+    private_metadata,
+    blocks: [
+      { type: "section", text: { type: "mrkdwn", text: headerText } },
+      {
+        type: "input",
+        block_id: SNAP_BLOCK_NAME,
+        label: { type: "plain_text", text: "Snapshot name" },
+        hint: { type: "plain_text", text: "1-128 chars [A-Za-z0-9._-], start with letter/digit, not sn_ or im_." },
+        element: {
+          type: "plain_text_input",
+          action_id: "name",
+          initial_value: initialName,
+          max_length: MAX_SNAP_NAME_LEN,
+        },
+      },
+      {
+        type: "input",
+        block_id: SNAP_BLOCK_DESC,
+        optional: true,
+        label: { type: "plain_text", text: "Description" },
+        element: {
+          type: "plain_text_input",
+          action_id: "description",
+          max_length: MAX_SNAP_DESC_LEN,
+        },
+      },
+    ],
+  };
+}
+
+/**
+ * Pure builder for /snap Step 2 (Delete snapshot).
+ * @param {{ channelId: string, orgId: string, account: string, snapshots: any[], usage?: any }} opts
+ */
+function buildSnapDeleteModal({ channelId, orgId, account, snapshots, usage = null }) {
+  const usageInfo = formatSnapUsage(usage);
+  const private_metadata = cut(
+    JSON.stringify({ channel_id: String(channelId ?? ""), org_id: orgId }),
+    MAX_PRIVATE_METADATA
+  );
+  const headerText = cut(
+    `*Account:* ${esc(account)}\n*Snapshots:* ${esc(usageInfo.text)}`,
+    MAX_TEXT
+  );
+
+  const options = (snapshots ?? [])
+    .filter((s) => s?.id)
+    .slice(0, MAX_MODAL_OPTIONS)
+    .map((s) => {
+      const sName = String(s.name ?? s.id);
+      const sStatus = String(s.status ?? "unknown");
+      return {
+        text: { type: "plain_text", text: cut(`${sName} (${sStatus})`, MAX_OPTION_TEXT) },
+        value: String(s.id),
+      };
+    });
+
+  if (options.length === 0) {
+    return {
+      type: "modal",
+      callback_id: SNAP_DELETE_CALLBACK_ID,
+      title: { type: "plain_text", text: "Delete snapshot" },
+      close: { type: "plain_text", text: "Close" },
+      private_metadata,
+      blocks: [
+        { type: "section", text: { type: "mrkdwn", text: headerText } },
+        { type: "section", text: { type: "mrkdwn", text: "No snapshots found in this account." } },
+      ],
+    };
+  }
+
+  return {
+    type: "modal",
+    callback_id: SNAP_DELETE_CALLBACK_ID,
+    title: { type: "plain_text", text: "Delete snapshot" },
+    submit: { type: "plain_text", text: "Delete" },
+    close: { type: "plain_text", text: "Cancel" },
+    private_metadata,
+    blocks: [
+      { type: "section", text: { type: "mrkdwn", text: headerText } },
+      {
+        type: "input",
+        block_id: SNAP_BLOCK_PICK,
+        label: { type: "plain_text", text: "Snapshot" },
+        element: {
+          type: "static_select",
+          action_id: "snapshot_id",
+          placeholder: { type: "plain_text", text: "Select a snapshot" },
+          options,
+        },
+      },
+      {
+        type: "input",
+        block_id: SNAP_BLOCK_CONFIRM,
+        label: { type: "plain_text", text: "Type name to confirm" },
+        hint: { type: "plain_text", text: "Enter the exact snapshot name shown above." },
+        element: {
+          type: "plain_text_input",
+          action_id: "confirm_name",
+          max_length: MAX_SNAP_NAME_LEN,
+        },
+      },
+    ],
+  };
+}
+
+/**
+ * Pure builder for /snap final confirmation view.
+ * @param {{ title: string, account: string, targetName: string, message: string }} opts
+ */
+function buildSnapResultView({ title, account, targetName, message }) {
+  return {
+    type: "modal",
+    callback_id: "ib_snap_done",
+    title: { type: "plain_text", text: cut(title, 24) },
+    close: { type: "plain_text", text: "Close" },
+    blocks: [
+      {
+        type: "section",
+        text: {
+          type: "mrkdwn",
+          text: cut(`*${esc(account)}* · \`${safeCode(targetName)}\`\n${esc(message)}`, MAX_TEXT),
+        },
+      },
+    ],
+  };
+}
+
+/**
+ * Handles /snap Step 1 submission -> updates modal to Save or Delete Step 2 within 3s.
+ * @param {Env} env @param {any} payload @returns {Promise<Response>}
+ */
+async function handleSnapStep1Submission(env, payload) {
+  /** @param {any} body */
+  const json = (body) => new Response(JSON.stringify(body), { headers: { "content-type": "application/json" } });
+  const meta = parseViewMeta(payload);
+  const userId = String(payload?.user?.id ?? "");
+  const channelId = String(meta?.channel_id ?? "");
+  const denied = authorize(env, userId, channelId);
+  if (denied) return json({ response_action: "errors", errors: { [SNAP_BLOCK_ACCOUNT]: denied } });
+
+  const values = payload?.view?.state?.values ?? {};
+  const orgId = String(values?.[SNAP_BLOCK_ACCOUNT]?.org_id?.selected_option?.value ?? "").trim();
+  const action = String(values?.[SNAP_BLOCK_ACTION]?.action?.selected_option?.value ?? "").trim();
+
+  const accounts = await loadAccounts(env);
+  const key = accounts.keys?.[orgId];
+  const account = accountLabel(accounts.orgNames, orgId);
+  if (!ORG_ID.test(orgId) || !key) {
+    return json({ response_action: "errors", errors: { [SNAP_BLOCK_ACCOUNT]: "Unknown account or missing API key." } });
+  }
+  if (action !== "save" && action !== "delete") {
+    return json({ response_action: "errors", errors: { [SNAP_BLOCK_ACTION]: "Choose Save or Delete." } });
+  }
+
+  try {
+    if (action === "save") {
+      const [machinesRes, usageRes] = await Promise.all([
+        instabox(env, key, "GET", "/v1/machines?limit=20", { timeoutMs: API_MODAL_TIMEOUT_MS }),
+        instabox(env, key, "GET", "/v1/usage", { timeoutMs: API_MODAL_TIMEOUT_MS }),
+      ]);
+
+      if (machinesRes.timedOut) {
+        return json({ response_action: "errors", errors: { [SNAP_BLOCK_ACCOUNT]: "InstaBox timed out checking machines. Try again." } });
+      }
+      if (!machinesRes.ok) {
+        const scope = machinesRes.status === 403 ? "machines:read" : null;
+        return json({ response_action: "errors", errors: { [SNAP_BLOCK_ACCOUNT]: explainFailure("List machines", account, machinesRes.status, machinesRes.data, machinesRes.retryAfter, scope) } });
+      }
+      if (usageRes.status === 401 || usageRes.status === 403) {
+        const scope = usageRes.status === 403 ? "images:read" : null;
+        return json({ response_action: "errors", errors: { [SNAP_BLOCK_ACCOUNT]: explainFailure("Read usage", account, usageRes.status, usageRes.data, usageRes.retryAfter, scope) } });
+      }
+
+      const usage = usageRes.ok ? usageRes.data : null;
+      const usageInfo = formatSnapUsage(usage);
+      if (usageInfo.atLimit) {
+        return json({
+          response_action: "errors",
+          errors: {
+            [SNAP_BLOCK_ACTION]: `Snapshot limit reached (${usageInfo.text}). Choose Delete snapshot to free a slot first.`,
+          },
+        });
+      }
+
+      const machines = Array.isArray(machinesRes.data?.machines) ? machinesRes.data.machines : [];
+      if (machines.length === 0) {
+        return json({ response_action: "errors", errors: { [SNAP_BLOCK_ACCOUNT]: `No live machine in ${account}. Create one first.` } });
+      }
+      if (machines.length > 1) {
+        return json({ response_action: "errors", errors: { [SNAP_BLOCK_ACCOUNT]: `Multiple machines in ${account} (${machines.length}); expected one.` } });
+      }
+      const machine = machines[0];
+      if (!MACHINE_ID.test(String(machine?.id ?? ""))) {
+        return json({ response_action: "errors", errors: { [SNAP_BLOCK_ACCOUNT]: `Unexpected machine id on ${account}.` } });
+      }
+
+      return json({
+        response_action: "update",
+        view: buildSnapSaveModal({
+          channelId,
+          orgId,
+          account,
+          machineId: String(machine.id),
+          machineName: String(machine.name ?? machine.id),
+          machineState: String(machine.state ?? ""),
+          usage,
+        }),
+      });
+    }
+
+    // action === "delete"
+    const [snapsRes, usageRes] = await Promise.all([
+      instabox(env, key, "GET", "/v1/snapshots", { timeoutMs: API_MODAL_TIMEOUT_MS }),
+      instabox(env, key, "GET", "/v1/usage", { timeoutMs: API_MODAL_TIMEOUT_MS }),
+    ]);
+
+    if (snapsRes.timedOut) {
+      return json({ response_action: "errors", errors: { [SNAP_BLOCK_ACCOUNT]: "InstaBox timed out listing snapshots. Try again." } });
+    }
+    if (!snapsRes.ok) {
+      const scope = snapsRes.status === 403 ? "images:read" : null;
+      return json({ response_action: "errors", errors: { [SNAP_BLOCK_ACCOUNT]: explainFailure("List snapshots", account, snapsRes.status, snapsRes.data, snapsRes.retryAfter, scope) } });
+    }
+
+    const allSnaps = Array.isArray(snapsRes.data?.snapshots) ? snapsRes.data.snapshots : [];
+    const snapshots = allSnaps.filter((s) => !s?.orgId || s.orgId === orgId);
+    if (snapshots.length === 0) {
+      return json({ response_action: "errors", errors: { [SNAP_BLOCK_ACTION]: `No snapshots found on ${account}.` } });
+    }
+
+    return json({
+      response_action: "update",
+      view: buildSnapDeleteModal({
+        channelId,
+        orgId,
+        account,
+        snapshots,
+        usage: usageRes.ok ? usageRes.data : null,
+      }),
+    });
+  } catch (err) {
+    console.error("snap step 1 error:", String(err));
+    return json({ response_action: "errors", errors: { [SNAP_BLOCK_ACCOUNT]: "Could not reach InstaBox." } });
+  }
+}
+
+/**
+ * Handles /snap Step 2 Save submission -> POST /v1/machines/{id}/snapshots.
+ * @param {Env} env @param {any} payload @returns {Promise<Response>}
+ */
+async function handleSnapSaveSubmission(env, payload) {
+  /** @param {any} body */
+  const json = (body) => new Response(JSON.stringify(body), { headers: { "content-type": "application/json" } });
+  const meta = parseViewMeta(payload);
+  const userId = String(payload?.user?.id ?? "");
+  const channelId = String(meta?.channel_id ?? "");
+  const denied = authorize(env, userId, channelId);
+  if (denied) return json({ response_action: "errors", errors: { [SNAP_BLOCK_NAME]: denied } });
+
+  const orgId = String(meta?.org_id ?? "");
+  const machineId = String(meta?.machine_id ?? "");
+  const values = payload?.view?.state?.values ?? {};
+  const name = stripControlSingle(values?.[SNAP_BLOCK_NAME]?.name?.value ?? "");
+  const description = stripControlSingle(values?.[SNAP_BLOCK_DESC]?.description?.value ?? "");
+
+  const nameErr = validateSnapshotName(name);
+  if (nameErr) return json({ response_action: "errors", errors: { [SNAP_BLOCK_NAME]: nameErr } });
+
+  const accounts = await loadAccounts(env);
+  const key = accounts.keys?.[orgId];
+  const account = accountLabel(accounts.orgNames, orgId);
+  if (!ORG_ID.test(orgId) || !MACHINE_ID.test(machineId) || !key) {
+    return json({ response_action: "errors", errors: { [SNAP_BLOCK_NAME]: "Invalid account or machine context." } });
+  }
+
+  const viewId = String(payload?.view?.id || crypto.randomUUID());
+  const idem = `slack-snap-save-${viewId}`;
+  /** @type {Record<string, unknown>} */
+  const body = { name };
+  if (description) body.description = description;
+
+  try {
+    const res = await instabox(env, key, "POST", `/v1/machines/${machineId}/snapshots`, {
+      body,
+      idem,
+      timeoutMs: API_MODAL_TIMEOUT_MS,
+    });
+
+    if (res.timedOut) {
+      await logAction(env, { userId, action: "snapshot.save", orgId, machineId, target: name, ok: true, detail: "requested_timeout" });
+      return json({
+        response_action: "update",
+        view: buildSnapResultView({
+          title: "Save snapshot",
+          account,
+          targetName: name,
+          message: "Snapshot requested (timed out waiting for API reply). Watch the channel for the snapshot card.",
+        }),
+      });
+    }
+
+    if (!res.ok) {
+      const code = String(res.data?.code ?? res.data?.error?.code ?? "");
+      await logAction(env, { userId, action: "snapshot.save", orgId, machineId, target: name, ok: false, detail: `${res.status} ${code}`.trim() });
+      let errMsg;
+      if (res.status === 403) {
+        errMsg = explainFailure("Save snapshot", account, 403, res.data, res.retryAfter, "images:write");
+      } else if (code === "quota_exceeded") {
+        errMsg = `Snapshot limit reached on ${account} (quota_exceeded). Run /snap and choose Delete snapshot to remove one first.`;
+      } else {
+        errMsg = explainFailure("Save snapshot", account, res.status, res.data, res.retryAfter);
+      }
+      return json({ response_action: "errors", errors: { [SNAP_BLOCK_NAME]: errMsg } });
+    }
+
+    const snapStatus = String(res.data?.status ?? (res.status === 201 ? "ready" : "pending"));
+    const isSyncDone = res.status === 201 || snapStatus === "ready";
+    const msg = isSyncDone
+      ? "Snapshot saved (201 done — status: ready). Watch the channel for the snapshot.created card."
+      : "Snapshot saving in background (202 pending). Watch the channel for the snapshot.created card.";
+
+    await logAction(env, { userId, action: "snapshot.save", orgId, machineId, target: name, ok: true, detail: `${res.status} ${snapStatus}` });
+    return json({
+      response_action: "update",
+      view: buildSnapResultView({ title: "Save snapshot", account, targetName: name, message: msg }),
+    });
+  } catch (err) {
+    console.error("snap save error:", String(err));
+    await logAction(env, { userId, action: "snapshot.save", orgId, machineId, target: name, ok: false, detail: "network_error" });
+    return json({ response_action: "errors", errors: { [SNAP_BLOCK_NAME]: `Save snapshot on ${account} failed: could not reach InstaBox.` } });
+  }
+}
+
+/**
+ * Handles /snap Step 2 Delete submission -> verifies name via GET, sends DELETE with X-Confirm-Delete.
+ * @param {Env} env @param {any} payload @returns {Promise<Response>}
+ */
+async function handleSnapDeleteSubmission(env, payload) {
+  /** @param {any} body */
+  const json = (body) => new Response(JSON.stringify(body), { headers: { "content-type": "application/json" } });
+  const meta = parseViewMeta(payload);
+  const userId = String(payload?.user?.id ?? "");
+  const channelId = String(meta?.channel_id ?? "");
+  const denied = authorize(env, userId, channelId);
+  if (denied) return json({ response_action: "errors", errors: { [SNAP_BLOCK_CONFIRM]: denied } });
+
+  const orgId = String(meta?.org_id ?? "");
+  const values = payload?.view?.state?.values ?? {};
+  const snapshotId = String(values?.[SNAP_BLOCK_PICK]?.snapshot_id?.selected_option?.value ?? "").trim();
+  const typedName = stripControlSingle(values?.[SNAP_BLOCK_CONFIRM]?.confirm_name?.value ?? "");
+
+  if (!snapshotId) return json({ response_action: "errors", errors: { [SNAP_BLOCK_PICK]: "Select a snapshot." } });
+  if (!typedName) return json({ response_action: "errors", errors: { [SNAP_BLOCK_CONFIRM]: "Type the exact snapshot name to confirm." } });
+
+  const accounts = await loadAccounts(env);
+  const key = accounts.keys?.[orgId];
+  const account = accountLabel(accounts.orgNames, orgId);
+  if (!ORG_ID.test(orgId) || !key) {
+    return json({ response_action: "errors", errors: { [SNAP_BLOCK_PICK]: "Invalid account context." } });
+  }
+
+  const deadline = Date.now() + API_MODAL_TIMEOUT_MS;
+  const remaining = () => Math.max(400, deadline - Date.now());
+
+  try {
+    const getRes = await instabox(env, key, "GET", `/v1/snapshots/${encodeURIComponent(snapshotId)}`, { timeoutMs: remaining() });
+    if (getRes.timedOut) {
+      return json({ response_action: "errors", errors: { [SNAP_BLOCK_CONFIRM]: "InstaBox timed out verifying snapshot. Try again." } });
+    }
+    if (!getRes.ok) {
+      const code = String(getRes.data?.code ?? getRes.data?.error?.code ?? "");
+      await logAction(env, { userId, action: "snapshot.delete", orgId, target: typedName, ok: false, detail: `verify ${getRes.status} ${code}`.trim() });
+      const scope = getRes.status === 403 ? "images:read" : null;
+      return json({ response_action: "errors", errors: { [SNAP_BLOCK_PICK]: explainFailure("Verify snapshot", account, getRes.status, getRes.data, getRes.retryAfter, scope) } });
+    }
+
+    const exactName = String(getRes.data?.name ?? "");
+    if (!exactName || typedName !== exactName) {
+      return json({
+        response_action: "errors",
+        errors: { [SNAP_BLOCK_CONFIRM]: `Name mismatch. Type the exact name: ${exactName || "(unknown)"}` },
+      });
+    }
+
+    const viewId = String(payload?.view?.id || crypto.randomUUID());
+    const delRes = await instabox(env, key, "DELETE", `/v1/snapshots/${encodeURIComponent(snapshotId)}`, {
+      confirmDelete: exactName,
+      idem: `slack-snap-del-${viewId}`,
+      timeoutMs: remaining(),
+    });
+
+    if (delRes.timedOut) {
+      await logAction(env, { userId, action: "snapshot.delete", orgId, target: exactName, ok: true, detail: "requested_timeout" });
+      return json({
+        response_action: "update",
+        view: buildSnapResultView({
+          title: "Delete snapshot",
+          account,
+          targetName: exactName,
+          message: "Snapshot delete requested (timed out waiting for reply). Watch the channel for the snapshot.deleted card.",
+        }),
+      });
+    }
+
+    if (!delRes.ok) {
+      const code = String(delRes.data?.code ?? delRes.data?.error?.code ?? "");
+      await logAction(env, { userId, action: "snapshot.delete", orgId, target: exactName, ok: false, detail: `${delRes.status} ${code}`.trim() });
+      const scope = delRes.status === 403 ? "images:delete" : null;
+      return json({
+        response_action: "errors",
+        errors: { [SNAP_BLOCK_CONFIRM]: explainFailure("Delete snapshot", account, delRes.status, delRes.data, delRes.retryAfter, scope) },
+      });
+    }
+
+    await logAction(env, { userId, action: "snapshot.delete", orgId, target: exactName, ok: true, detail: `${delRes.status}` });
+    return json({
+      response_action: "update",
+      view: buildSnapResultView({
+        title: "Delete snapshot",
+        account,
+        targetName: exactName,
+        message: "Snapshot deleted. Watch the channel for the snapshot.deleted card.",
+      }),
+    });
+  } catch (err) {
+    console.error("snap delete error:", String(err));
+    await logAction(env, { userId, action: "snapshot.delete", orgId, target: typedName, ok: false, detail: "network_error" });
+    return json({ response_action: "errors", errors: { [SNAP_BLOCK_CONFIRM]: `Delete snapshot on ${account} failed: could not reach InstaBox.` } });
+  }
+}
+
 /**
  * Parses `/note <account label> <text>` (with optional `project=... | purpose` split at first ` | `).
  * Strips control chars and limits purpose to 300 chars.
@@ -2257,6 +2910,18 @@ async function handleSlashCommand(form, env, ctx) {
     }
     return json(await handleNoteCommand(form, env, accountsData));
   }
+  if (command === "/snap") {
+    const accounts = menuAccounts(accountsData);
+    if (accounts.length === 0) {
+      return json({ response_type: "ephemeral", text: "No account has an API key stored yet. Add one with scripts/add-account.mjs." });
+    }
+    const view = buildSnapStep1Modal({ channelId, accounts });
+    const opened = await openSlackModal(env, form.get("trigger_id"), view);
+    if (!opened.ok) {
+      return json({ response_type: "ephemeral", text: `Could not open snapshot modal (${opened.error}).` });
+    }
+    return new Response("");
+  }
   if (command === "/machines") {
     const sub = String(form.get("text") ?? "").trim().toLowerCase();
     if (sub === "refresh") {
@@ -2296,8 +2961,12 @@ async function handleSlackInteraction(req, env, ctx) {
     return new Response("bad payload", { status: 400 });
   }
 
-  if (payload?.type === "view_submission" && payload?.view?.callback_id === NOTE_MODAL_CALLBACK_ID) {
-    return await handleNoteModalSubmission(env, payload);
+  if (payload?.type === "view_submission") {
+    const cb = String(payload?.view?.callback_id ?? "");
+    if (cb === NOTE_MODAL_CALLBACK_ID) return await handleNoteModalSubmission(env, payload);
+    if (cb === SNAP_STEP1_CALLBACK_ID) return await handleSnapStep1Submission(env, payload);
+    if (cb === SNAP_SAVE_CALLBACK_ID) return await handleSnapSaveSubmission(env, payload);
+    if (cb === SNAP_DELETE_CALLBACK_ID) return await handleSnapDeleteSubmission(env, payload);
   }
 
   const base = (env.PUBLIC_URL ?? new URL(req.url).origin).replace(/\/$/, "");
@@ -2480,6 +3149,17 @@ export const __test = {
   handleNoteModalMachineSelect,
   openNoteModalFromButton,
   refreshMachines,
+  logAction,
+  defaultSnapshotName,
+  validateSnapshotName,
+  formatSnapUsage,
+  buildSnapStep1Modal,
+  buildSnapSaveModal,
+  buildSnapDeleteModal,
+  buildSnapResultView,
+  handleSnapStep1Submission,
+  handleSnapSaveSubmission,
+  handleSnapDeleteSubmission,
 };
 
 

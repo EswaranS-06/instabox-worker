@@ -1,6 +1,14 @@
 # instabox-worker
 
-Cloudflare Worker (`src/index.js`) that relays InstaBox webhooks to Slack and controls InstaBox machines from Slack buttons and slash commands (`/menu`, `/ssh`, `/mstatus`, `/start`, `/stop`, `/resume`, `/wake`).
+Cloudflare Worker (`src/index.js`) that relays InstaBox webhooks to Slack and controls InstaBox machines from Slack buttons and slash commands (`/menu`, `/ssh`, `/mstatus`, `/start`, `/stop`, `/resume`, `/wake`, `/note`, `/machines`, `/snap`).
+
+## API Key Scopes
+
+- `/mstatus`, `/machines refresh`: `machines:read`
+- `/menu` status / start / stop / pause / resume / wake / SSH: `machines:read`, `machines:write`
+- `/snap` (list / save / delete): `images:read`, `images:write`, `images:delete`, plus `machines:read` (for live machine & usage check)
+- `/create` (create machine): `machines:write`, `machines:read` (plus `images:read` when creating from a snapshot)
+- `/delete` (delete machine): `machines:delete`, `machines:read`
 
 Per-account InstaBox API keys and webhook signing secrets are stored encrypted (AES-256-GCM) in Cloudflare D1 (`DB`), merged with legacy environment variables (`INSTABOX_KEYS`, `ORG_NAMES`, `WHSEC_LIST`) so unmigrated accounts keep working per account until each account is migrated to D1.
 

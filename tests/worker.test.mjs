@@ -42,6 +42,16 @@ const {
   handleNoteModalMachineSelect,
   openNoteModalFromButton,
   refreshMachines,
+  defaultSnapshotName,
+  validateSnapshotName,
+  formatSnapUsage,
+  buildSnapStep1Modal,
+  buildSnapSaveModal,
+  buildSnapDeleteModal,
+  buildSnapResultView,
+  handleSnapStep1Submission,
+  handleSnapSaveSubmission,
+  handleSnapDeleteSubmission,
 } = __test;
 
 /** Generates a random 32-byte base64 key for tests. */
@@ -1283,5 +1293,339 @@ test("Phase 1: migrations and schema.sql parse cleanly", async () => {
     const colsSchema = dbSchema.prepare("PRAGMA table_info(machines)").all().map((c) => c.name);
     assert.deepEqual(colsSchema.sort(), colsMig.sort());
     dbSchema.close();
+  }
+});
+
+test("Phase 2: snapshot name validation, default name, usage formatting, and modal Slack limits", () => {
+  const dt = new Date("2026-12-06T11:23:00Z");
+  assert.equal(defaultSnapshotName("E27", dt), "E27-20261206-1123");
+  assert.equal(validateSnapshotName(defaultSnapshotName("sn_box", dt)), null);
+  assert.equal(validateSnapshotName(defaultSnapshotName("im_box", dt)), null);
+
+  assert.equal(validateSnapshotName("valid.snap_1-a"), null);
+  assert.equal(validateSnapshotName("a".repeat(128)), null);
+  assert.ok(validateSnapshotName(""));
+  assert.ok(validateSnapshotName("a".repeat(129)));
+  assert.ok(validateSnapshotName("-starts-dash"));
+  assert.ok(validateSnapshotName(".starts-dot"));
+  assert.ok(validateSnapshotName("bad space"));
+  assert.ok(validateSnapshotName("sn_reserved"));
+  assert.ok(validateSnapshotName("im_reserved"));
+
+  assert.deepEqual(formatSnapUsage({ snapshots: 3, limits: { maxSnapshots: 5, unlimited: [] } }), {
+    used: 3, max: 5, unlimited: false, atLimit: false, text: "3/5 used",
+  });
+  assert.deepEqual(formatSnapUsage({ snapshots: 5, limits: { maxSnapshots: 5, unlimited: [] } }), {
+    used: 5, max: 5, unlimited: false, atLimit: true, text: "5/5 used",
+  });
+  assert.deepEqual(formatSnapUsage({ snapshots: 9, limits: { maxSnapshots: 0, unlimited: ["maxSnapshots"] } }), {
+    used: 9, max: 0, unlimited: true, atLimit: false, text: "9 used (unlimited)",
+  });
+
+  const manyAccounts = Array.from({ length: 120 }, (_, i) => ({ orgId: `org_${i}`, label: `ACC${i}` }));
+  const m1 = buildSnapStep1Modal({ channelId: "C1", accounts: manyAccounts });
+  assert.equal(m1.blocks[0].element.options.length, 100);
+
+  const mSaveOk = buildSnapSaveModal({
+    channelId: "C1",
+    orgId: "org_1",
+    account: "E27",
+    machineId: "m_1",
+    machineName: "box-1",
+    machineState: "stopped",
+    usage: { snapshots: 2, limits: { maxSnapshots: 5, unlimited: [] } },
+    defaultName: "E27-20261206-1123",
+  });
+  assert.match(mSaveOk.blocks[0].text.text, /2\/5 used/);
+  assert.equal(mSaveOk.submit?.text, "Save");
+  assert.equal(mSaveOk.blocks[1].element.initial_value, "E27-20261206-1123");
+
+  const mSaveBlocked = buildSnapSaveModal({
+    channelId: "C1",
+    orgId: "org_1",
+    account: "E27",
+    machineId: "m_1",
+    machineName: "box-1",
+    usage: { snapshots: 5, limits: { maxSnapshots: 5, unlimited: [] } },
+  });
+  assert.equal(mSaveBlocked.submit, undefined);
+  assert.match(mSaveBlocked.blocks[1].text.text, /5\/5 used/);
+  assert.match(mSaveBlocked.blocks[1].text.text, /Delete snapshot/);
+
+  const manySnaps = Array.from({ length: 120 }, (_, i) => ({ id: `sn_${i}`, name: `snap-${i}`, status: i % 2 ? "ready" : "pending" }));
+  const mDel = buildSnapDeleteModal({
+    channelId: "C1",
+    orgId: "org_1",
+    account: "E27",
+    snapshots: manySnaps,
+    usage: { snapshots: 5, limits: { maxSnapshots: 5, unlimited: [] } },
+  });
+  assert.equal(mDel.blocks[1].element.options.length, 100);
+  assert.match(mDel.blocks[1].element.options[0].text.text, /snap-0 \(pending\)/);
+
+  const mDone = buildSnapResultView({ title: "Save snapshot", account: "E27", targetName: "snap-1", message: "Done" });
+  for (const v of [m1, mSaveOk, mSaveBlocked, mDel, mDone]) {
+    assert.ok(v.title.text.length <= 24);
+    if (v.submit) assert.ok(v.submit.text.length <= 24);
+    if (v.close) assert.ok(v.close.text.length <= 24);
+    assert.ok(v.blocks.length <= 100);
+    if (v.private_metadata) assert.ok(v.private_metadata.length <= 3000);
+  }
+});
+
+test("Phase 2: /snap modal open, Step 1 Save/Delete routing, 5/5 limit block, Save 201/202 & Delete X-Confirm-Delete + actions_log", async () => {
+  const signingSecret = "slack_sec";
+  /** @type {any[]} */
+  const actionLogs = [];
+  const fakeDb = {
+    prepare(sql) {
+      return {
+        bind(...args) {
+          return {
+            run: async () => {
+              if (/INSERT INTO actions_log/i.test(sql)) {
+                actionLogs.push(args);
+              }
+              return { success: true };
+            },
+          };
+        },
+      };
+    },
+  };
+  const env = {
+    SLACK_SIGNING_SECRET: signingSecret,
+    SLACK_BOT_TOKEN: "xoxb-test",
+    SLACK_ALLOWED_USERS: "U1",
+    SLACK_ALLOWED_CHANNEL: "C1",
+    ORG_NAMES: JSON.stringify({ org_1: "E27" }),
+    INSTABOX_KEYS: JSON.stringify({ org_1: "ibk_snap_1" }),
+    DB: fakeDb,
+  };
+  resetAccountsCache();
+
+  const origFetch = globalThis.fetch;
+  try {
+    // 1) /snap opens Modal 1
+    /** @type {any} */
+    let opened = null;
+    globalThis.fetch = async (url, init) => {
+      if (String(url) === "https://slack.com/api/views.open") {
+        opened = JSON.parse(String(init?.body ?? "{}"));
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      return new Response("not found", { status: 404 });
+    };
+    const slashBody = new URLSearchParams({ command: "/snap", text: "", user_id: "U1", channel_id: "C1", trigger_id: "trig_snap" }).toString();
+    const slashRes = await worker.fetch(
+      new Request("https://worker.example/slack", { method: "POST", headers: await signSlack(slashBody, signingSecret), body: slashBody }),
+      env,
+      { waitUntil() {} }
+    );
+    assert.equal(slashRes.status, 200);
+    assert.equal(await slashRes.text(), "");
+    assert.equal(opened?.view?.callback_id, "ib_snap_step1");
+
+    // 2) Step 1 authorization check
+    const unauthStep1 = await (await handleSnapStep1Submission(env, {
+      type: "view_submission",
+      user: { id: "U99" },
+      view: { callback_id: "ib_snap_step1", private_metadata: JSON.stringify({ channel_id: "C1" }), state: { values: {} } },
+    })).json();
+    assert.equal(unauthStep1.response_action, "errors");
+
+    // 3) Step 1 Save at 5/5 snapshot limit -> blocked with Delete hint
+    globalThis.fetch = async (url) => {
+      if (String(url).includes("/v1/machines")) {
+        return new Response(JSON.stringify({ machines: [{ id: "m_1", name: "e27-box", state: "stopped" }] }), { status: 200 });
+      }
+      if (String(url).includes("/v1/usage")) {
+        return new Response(JSON.stringify({ snapshots: 5, limits: { maxSnapshots: 5, unlimited: [] } }), { status: 200 });
+      }
+      return new Response("not found", { status: 404 });
+    };
+    const atLimitRes = await (await handleSnapStep1Submission(env, {
+      type: "view_submission",
+      user: { id: "U1" },
+      view: {
+        callback_id: "ib_snap_step1",
+        private_metadata: JSON.stringify({ channel_id: "C1" }),
+        state: {
+          values: {
+            ib_snap_account: { org_id: { selected_option: { value: "org_1" } } },
+            ib_snap_action: { action: { selected_option: { value: "save" } } },
+          },
+        },
+      },
+    })).json();
+    assert.equal(atLimitRes.response_action, "errors");
+    assert.match(atLimitRes.errors.ib_snap_action, /5\/5 used/);
+    assert.match(atLimitRes.errors.ib_snap_action, /Delete/);
+
+    // 4) Step 1 Save when 2/5 used -> response_action update to Save modal
+    globalThis.fetch = async (url) => {
+      if (String(url).includes("/v1/machines")) {
+        return new Response(JSON.stringify({ machines: [{ id: "m_1", name: "e27-box", state: "stopped" }] }), { status: 200 });
+      }
+      if (String(url).includes("/v1/usage")) {
+        return new Response(JSON.stringify({ snapshots: 2, limits: { maxSnapshots: 5, unlimited: [] } }), { status: 200 });
+      }
+      return new Response("not found", { status: 404 });
+    };
+    const saveStep2 = await (await handleSnapStep1Submission(env, {
+      type: "view_submission",
+      user: { id: "U1" },
+      view: {
+        callback_id: "ib_snap_step1",
+        private_metadata: JSON.stringify({ channel_id: "C1" }),
+        state: {
+          values: {
+            ib_snap_account: { org_id: { selected_option: { value: "org_1" } } },
+            ib_snap_action: { action: { selected_option: { value: "save" } } },
+          },
+        },
+      },
+    })).json();
+    assert.equal(saveStep2.response_action, "update");
+    assert.equal(saveStep2.view.callback_id, "ib_snap_save");
+    assert.match(saveStep2.view.blocks[0].text.text, /2\/5 used/);
+    assert.match(saveStep2.view.blocks[1].element.initial_value, /^E27-\d{8}-\d{4}$/);
+
+    // 5) Step 1 Delete -> response_action update to Delete modal
+    globalThis.fetch = async (url) => {
+      if (String(url).includes("/v1/snapshots")) {
+        return new Response(JSON.stringify({ snapshots: [{ id: "sn_1", name: "old-snap", status: "ready", orgId: "org_1" }] }), { status: 200 });
+      }
+      if (String(url).includes("/v1/usage")) {
+        return new Response(JSON.stringify({ snapshots: 2, limits: { maxSnapshots: 5, unlimited: [] } }), { status: 200 });
+      }
+      return new Response("not found", { status: 404 });
+    };
+    const delStep2 = await (await handleSnapStep1Submission(env, {
+      type: "view_submission",
+      user: { id: "U1" },
+      view: {
+        callback_id: "ib_snap_step1",
+        private_metadata: JSON.stringify({ channel_id: "C1" }),
+        state: {
+          values: {
+            ib_snap_account: { org_id: { selected_option: { value: "org_1" } } },
+            ib_snap_action: { action: { selected_option: { value: "delete" } } },
+          },
+        },
+      },
+    })).json();
+    assert.equal(delStep2.response_action, "update");
+    assert.equal(delStep2.view.callback_id, "ib_snap_delete");
+    assert.equal(delStep2.view.blocks[1].element.options[0].text.text, "old-snap (ready)");
+
+    // 6) Save submit validation + 201 done + 202 pending + quota_exceeded + 403 scope mapping
+    const makeSaveSubmit = (name, viewId = "V_SAVE_1") => ({
+      type: "view_submission",
+      user: { id: "U1" },
+      view: {
+        id: viewId,
+        callback_id: "ib_snap_save",
+        private_metadata: JSON.stringify({ channel_id: "C1", org_id: "org_1", machine_id: "m_1", machine_name: "e27-box" }),
+        state: {
+          values: {
+            ib_snap_name: { name: { value: name } },
+            ib_snap_desc: { description: { value: "Checkpoint" } },
+          },
+        },
+      },
+    });
+
+    const badName = await (await handleSnapSaveSubmission(env, makeSaveSubmit("sn_bad"))).json();
+    assert.equal(badName.response_action, "errors");
+    assert.match(badName.errors.ib_snap_name, /sn_ or im_/);
+
+    /** @type {any} */
+    let lastSaveReq = null;
+    globalThis.fetch = async (url, init) => {
+      lastSaveReq = { url: String(url), headers: init?.headers, body: JSON.parse(String(init?.body ?? "{}")) };
+      return new Response(JSON.stringify({ id: "sn_new1", name: "e27-snap", status: "ready" }), { status: 201 });
+    };
+    const saved201 = await (await handleSnapSaveSubmission(env, makeSaveSubmit("e27-snap", "V_201"))).json();
+    assert.equal(saved201.response_action, "update");
+    assert.match(saved201.view.blocks[0].text.text, /201 done/);
+    assert.equal(lastSaveReq.headers["Idempotency-Key"], "slack-snap-save-V_201");
+    assert.equal(actionLogs.at(-1)[2], "snapshot.save");
+    assert.equal(actionLogs.at(-1)[6], 1);
+
+    globalThis.fetch = async () => new Response(JSON.stringify({ id: "sn_new2", name: "e27-snap-2", status: "pending" }), { status: 202 });
+    const saved202 = await (await handleSnapSaveSubmission(env, makeSaveSubmit("e27-snap-2", "V_202"))).json();
+    assert.equal(saved202.response_action, "update");
+    assert.match(saved202.view.blocks[0].text.text, /202 pending/);
+
+    globalThis.fetch = async () => new Response(JSON.stringify({ error: { code: "quota_exceeded" } }), { status: 429 });
+    const quotaErr = await (await handleSnapSaveSubmission(env, makeSaveSubmit("e27-snap-3", "V_Q"))).json();
+    assert.equal(quotaErr.response_action, "errors");
+    assert.match(quotaErr.errors.ib_snap_name, /quota_exceeded/);
+    assert.match(quotaErr.errors.ib_snap_name, /Delete snapshot/);
+
+    globalThis.fetch = async () => new Response(JSON.stringify({ error: { code: "missing_scope" } }), { status: 403 });
+    const save403 = await (await handleSnapSaveSubmission(env, makeSaveSubmit("e27-snap-4", "V_403"))).json();
+    assert.equal(save403.response_action, "errors");
+    assert.match(save403.errors.ib_snap_name, /images:write/);
+
+    // 7) Delete submit: mismatch blocked, exact name sends X-Confirm-Delete + Idempotency-Key, 403 maps images:delete
+    const makeDelSubmit = (confirmName, viewId = "V_DEL_1") => ({
+      type: "view_submission",
+      user: { id: "U1" },
+      view: {
+        id: viewId,
+        callback_id: "ib_snap_delete",
+        private_metadata: JSON.stringify({ channel_id: "C1", org_id: "org_1" }),
+        state: {
+          values: {
+            ib_snap_pick: { snapshot_id: { selected_option: { value: "sn_1" } } },
+            ib_snap_confirm: { confirm_name: { value: confirmName } },
+          },
+        },
+      },
+    });
+
+    let deleteCalled = false;
+    globalThis.fetch = async (url, init) => {
+      if (init?.method === "GET") {
+        return new Response(JSON.stringify({ id: "sn_1", name: "old-snap", status: "ready" }), { status: 200 });
+      }
+      deleteCalled = true;
+      return new Response(null, { status: 204 });
+    };
+    const mismatch = await (await handleSnapDeleteSubmission(env, makeDelSubmit("wrong-name"))).json();
+    assert.equal(mismatch.response_action, "errors");
+    assert.equal(deleteCalled, false);
+
+    /** @type {any} */
+    let delReq = null;
+    globalThis.fetch = async (url, init) => {
+      if (init?.method === "GET") {
+        return new Response(JSON.stringify({ id: "sn_1", name: "old-snap", status: "ready" }), { status: 200 });
+      }
+      delReq = { url: String(url), method: init?.method, headers: init?.headers };
+      return new Response(null, { status: 204 });
+    };
+    const delOk = await (await handleSnapDeleteSubmission(env, makeDelSubmit("old-snap", "V_DEL_OK"))).json();
+    assert.equal(delOk.response_action, "update");
+    assert.equal(delReq.method, "DELETE");
+    assert.equal(delReq.headers["X-Confirm-Delete"], "old-snap");
+    assert.equal(delReq.headers["Idempotency-Key"], "slack-snap-del-V_DEL_OK");
+    assert.equal(actionLogs.at(-1)[2], "snapshot.delete");
+    assert.equal(actionLogs.at(-1)[6], 1);
+
+    globalThis.fetch = async (url, init) => {
+      if (init?.method === "GET") {
+        return new Response(JSON.stringify({ id: "sn_1", name: "old-snap", status: "ready" }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ error: { code: "missing_scope" } }), { status: 403 });
+    };
+    const del403 = await (await handleSnapDeleteSubmission(env, makeDelSubmit("old-snap", "V_DEL_403"))).json();
+    assert.equal(del403.response_action, "errors");
+    assert.match(del403.errors.ib_snap_confirm, /images:delete/);
+    assert.equal(actionLogs.at(-1)[6], 0);
+  } finally {
+    globalThis.fetch = origFetch;
   }
 });
