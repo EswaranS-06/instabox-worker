@@ -146,7 +146,7 @@ function bytesToB64(bytes) {
 /**
  * Imports a 32-byte base64 AES-GCM key from env.ENCRYPTION_KEY.
  * @param {string} b64Key
- * @param {KeyUsage[]} usages
+ * @param {("encrypt" | "decrypt")[]} usages
  * @returns {Promise<CryptoKey>}
  */
 async function importAesKey(b64Key, usages) {
@@ -788,8 +788,11 @@ async function replyCard(url, visibility, view, base) {
 function authorize(env, userId, channelId) {
   const allowedUsers = parseList(env.SLACK_ALLOWED_USERS);
   const allowedChannel = String(env.SLACK_ALLOWED_CHANNEL ?? "").trim();
-  if (allowedUsers.length === 0 || !allowedChannel) {
-    return "Actions are not configured: set SLACK_ALLOWED_USERS and SLACK_ALLOWED_CHANNEL.";
+  const missing = [];
+  if (allowedUsers.length === 0) missing.push("SLACK_ALLOWED_USERS");
+  if (!allowedChannel) missing.push("SLACK_ALLOWED_CHANNEL");
+  if (missing.length > 0) {
+    return `Actions are not configured: missing ${missing.join(" and ")}.`;
   }
   if (!allowedUsers.includes(userId)) {
     console.log("denied: user not allowed", userId);
@@ -1339,17 +1342,59 @@ async function handleInstaboxWebhook(req, env, url) {
   return new Response("ok");
 }
 
+/** GET /health: reports missing required settings (names only) and loaded account count.
+ * @param {Env} env @returns {Promise<Response>} */
+async function handleHealth(env) {
+  /** @type {string[]} */
+  const missing = [];
+  if (!String(env.SLACK_URL ?? "").trim()) missing.push("SLACK_URL");
+  if (!String(env.SLACK_SIGNING_SECRET ?? "").trim()) missing.push("SLACK_SIGNING_SECRET");
+  if (parseList(env.SLACK_ALLOWED_USERS).length === 0) missing.push("SLACK_ALLOWED_USERS");
+  if (!String(env.SLACK_ALLOWED_CHANNEL ?? "").trim()) missing.push("SLACK_ALLOWED_CHANNEL");
+  if (!String(env.ENCRYPTION_KEY ?? "").trim()) missing.push("ENCRYPTION_KEY");
+  if (!env.DB) missing.push("DB");
+
+  const accounts = await loadAccounts(env);
+  const count = new Set([...Object.keys(accounts.orgNames), ...Object.keys(accounts.keys)]).size;
+  return new Response(JSON.stringify({ ok: missing.length === 0, missing, accounts: count }), {
+    headers: { "content-type": "application/json" },
+  });
+}
+
 export default {
   /** @param {Request} req @param {Env} env @param {Ctx} ctx @returns {Promise<Response>} */
   async fetch(req, env, ctx) {
     const url = new URL(req.url);
 
-    if (req.method === "GET") return serveIcon(url.pathname) ?? new Response("ok");
+    if (req.method === "GET") {
+      if (url.pathname === "/health") return handleHealth(env);
+      return serveIcon(url.pathname) ?? new Response("ok");
+    }
     if (req.method !== "POST") return new Response("method not allowed", { status: 405 });
 
     if (url.pathname === "/slack") return handleSlackInteraction(req, env, ctx);
     return handleInstaboxWebhook(req, env, url);
   }
+};
+
+export const __test = {
+  encryptSecret,
+  decryptSecret,
+  isValidSignature,
+  isValidSlackSignature,
+  parseMap,
+  parseList,
+  loadAccounts,
+  resetAccountsCache: () => { accountsCache = null; },
+  authorize,
+  buildView,
+  renderContainer,
+  renderClassic,
+  resultView,
+  separate,
+  EVENT_CATALOG,
+  accountLabel,
+  menuAccounts,
 };
 
 

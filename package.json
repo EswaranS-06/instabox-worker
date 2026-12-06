@@ -1,0 +1,16 @@
+{
+  "name": "instabox-monitor",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "check": "node scripts/check-secrets.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test tests/*.test.mjs",
+    "deploy": "npm run typecheck && npm test && node scripts/check-secrets.mjs && wrangler deploy"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261201.1",
+    "typescript": "^5.7.0",
+    "wrangler": "^4.171.0"
+  }
+}
