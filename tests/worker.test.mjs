@@ -22,6 +22,11 @@ const {
   resultView,
   separate,
   EVENT_CATALOG,
+  upsertMachineOnWebhook,
+  getNotes,
+  parseNoteCommand,
+  handleNoteCommand,
+  handleMachinesCommand,
 } = __test;
 
 /** Generates a random 32-byte base64 key for tests. */
@@ -311,5 +316,143 @@ test("fetch() webhook handler and GET /health", async () => {
     assert.equal(errRes.status, 502);
   } finally {
     globalThis.fetch = origFetch;
+  }
+});
+
+test("Part 2: parseNoteCommand, control char stripping, 300-char trim", () => {
+  assert.deepEqual(parseNoteCommand("E27 Postgres host"), {
+    labelInput: "E27",
+    project: null,
+    purpose: "Postgres host",
+  });
+  assert.deepEqual(parseNoteCommand("E27 project=secondbrain | Postgres\x00\x07 host"), {
+    labelInput: "E27",
+    project: "secondbrain",
+    purpose: "Postgres host",
+  });
+  const longText = "a".repeat(350);
+  const trimmed = parseNoteCommand(`E27 ${longText}`);
+  assert.equal("error" in trimmed ? -1 : trimmed.purpose.length, 300);
+  assert.ok("error" in parseNoteCommand("E27"));
+});
+
+test("Part 2: upsertMachineOnWebhook, getNotes, buildView Purpose field", async () => {
+  /** @type {{ sql: string, args: any[] }[]} */
+  const queries = [];
+  const fakeDb = {
+    prepare(sql) {
+      return {
+        bind(...args) {
+          return {
+            run: async () => {
+              queries.push({ sql, args });
+              return { success: true };
+            },
+            all: async () => {
+              queries.push({ sql, args });
+              return {
+                results: [
+                  {
+                    machine_id: "sbx_1234",
+                    org_id: "org_test1",
+                    name: "dev-box",
+                    purpose: "SecondBrain <prod> & DB",
+                    project: "secondbrain",
+                  },
+                ],
+              };
+            },
+          };
+        },
+      };
+    },
+  };
+
+  await upsertMachineOnWebhook(
+    { DB: fakeDb },
+    { machineId: "sbx_1234", orgId: "org_test1", name: "dev-box", isStarted: true, now: "2026-12-06T08:00:00Z" }
+  );
+  assert.equal(queries.length, 1);
+  assert.match(queries[0].sql, /INSERT INTO machines/i);
+  assert.match(queries[0].sql, /ON CONFLICT\(machine_id\) DO UPDATE/i);
+  assert.equal(queries[0].args[4], "2026-12-06T08:00:00Z"); // last_started set on sandbox.started
+
+  await upsertMachineOnWebhook(
+    { DB: fakeDb },
+    { machineId: "sbx_1234", orgId: "org_test1", name: "dev-box", isStarted: false, now: "2026-12-06T08:05:00Z" }
+  );
+  assert.equal(queries[1].args[4], null); // last_started null on non-start event
+
+  const notesMap = await getNotes({ DB: fakeDb }, ["sbx_1234"]);
+  assert.equal(notesMap.sbx_1234.purpose, "SecondBrain <prod> & DB");
+
+  const accounts = { keys: {}, orgNames: { org_test1: "E27" }, whsecs: [], whsecByOrg: {} };
+  const ev = {
+    type: "sandbox.started",
+    orgId: "org_test1",
+    createdAt: "2026-12-06T08:00:00Z",
+    data: { state: "running", sandbox: { id: "sbx_1234", name: "dev-box" } },
+  };
+  const viewWithNote = buildView(ev, {}, accounts, notesMap.sbx_1234);
+  const purposeField = viewWithNote.body[0].fields.find((f) => f.text.startsWith("*Purpose*"));
+  assert.ok(purposeField);
+  assert.match(purposeField.text, /SecondBrain &lt;prod&gt; &amp; DB/);
+
+  const viewNoNote = buildView(ev, {}, accounts, null);
+  const emptyPurposeField = viewNoNote.body[0].fields.find((f) => f.text.startsWith("*Purpose*"));
+  assert.match(emptyPurposeField.text, /not set/);
+});
+
+test("Part 2: handleNoteCommand unknown label & upsert, handleMachinesCommand output limits", async () => {
+  const manyRows = Array.from({ length: 25 }, (_, i) => ({
+    machine_id: `sbx_${i}`,
+    org_id: "org_test1",
+    name: `box-${i}`,
+    purpose: i === 0 ? "" : `Purpose ${i}`,
+    project: i === 0 ? "" : "proj",
+    last_started: i === 0 ? null : "2026-12-06T08:00:00Z",
+    last_seen: "2026-12-06T08:00:00Z",
+  }));
+
+  /** @type {any} */
+  let upsertedArgs = null;
+  const fakeDb = {
+    prepare(sql) {
+      const exec = (args) => ({
+        all: async () => {
+          if (sql.includes("WHERE org_id = ?")) return { results: [{ machine_id: "sbx_1", name: "box-1" }] };
+          return { results: manyRows };
+        },
+        run: async () => {
+          upsertedArgs = args;
+          return { success: true };
+        },
+      });
+      return {
+        bind: (...args) => exec(args),
+        all: () => exec([]).all(),
+      };
+    },
+  };
+
+  const accountsData = { keys: { org_test1: "ibk_1" }, orgNames: { org_test1: "E27" }, whsecs: [], whsecByOrg: {} };
+  const unknownRes = await handleNoteCommand(new URLSearchParams({ text: "NOPE hello", user_id: "U1" }), { DB: fakeDb }, accountsData);
+  assert.match(unknownRes.text, /Valid labels: E27/);
+
+  const okRes = await handleNoteCommand(
+    new URLSearchParams({ text: "e27 project=secondbrain | Postgres host", user_id: "U1" }),
+    { DB: fakeDb },
+    accountsData
+  );
+  assert.match(okRes.text, /Saved note for \*E27\*/);
+  assert.ok(upsertedArgs);
+  assert.equal(upsertedArgs[3], "Postgres host");
+  assert.equal(upsertedArgs[4], "secondbrain");
+
+  const machinesRes = await handleMachinesCommand({ DB: fakeDb }, accountsData);
+  assert.equal(machinesRes.blocks.length, 20);
+  assert.match(machinesRes.blocks[0].text.text, /no purpose/);
+  for (const b of machinesRes.blocks) {
+    assert.ok(b.text.text.length <= 3000);
   }
 });

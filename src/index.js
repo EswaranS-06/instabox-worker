@@ -412,6 +412,55 @@ async function loadAccounts(env) {
   return data;
 }
 
+/**
+ * Upserts a machine row on sandbox.* webhooks (first_seen on insert only, last_started on sandbox.started).
+ * Never throws so it cannot block Slack delivery.
+ * @param {Env} env
+ * @param {{ machineId: string, orgId: string, name: string | null, isStarted: boolean, now: string }} info
+ */
+async function upsertMachineOnWebhook(env, { machineId, orgId, name, isStarted, now }) {
+  if (!env.DB) return;
+  try {
+    await env.DB.prepare(
+      `INSERT INTO machines (machine_id, org_id, name, first_seen, last_started, last_seen, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(machine_id) DO UPDATE SET
+         org_id = excluded.org_id,
+         name = COALESCE(excluded.name, machines.name),
+         last_started = COALESCE(excluded.last_started, machines.last_started),
+         last_seen = excluded.last_seen,
+         updated_at = excluded.updated_at`
+    ).bind(machineId, orgId, name, now, isStarted ? now : null, now, now).run();
+  } catch (err) {
+    console.error("machine upsert failed:", String(err));
+  }
+}
+
+/**
+ * Fetches machine rows by machine_id from D1, returning a map machine_id -> row.
+ * @param {Env} env @param {string[]} ids @returns {Promise<Record<string, any>>}
+ */
+async function getNotes(env, ids) {
+  const clean = [...new Set((ids ?? []).filter((id) => typeof id === "string" && id.trim()))];
+  if (!env.DB || clean.length === 0) return {};
+  try {
+    const placeholders = clean.map(() => "?").join(",");
+    const { results } = await env.DB.prepare(
+      `SELECT machine_id, org_id, name, purpose, project, notes, first_seen, last_started, last_seen, updated_by, updated_at
+       FROM machines WHERE machine_id IN (${placeholders})`
+    ).bind(...clean).all();
+    /** @type {Record<string, any>} */
+    const map = {};
+    for (const row of results ?? []) {
+      if (row?.machine_id) map[String(row.machine_id)] = row;
+    }
+    return map;
+  } catch (err) {
+    console.error("getNotes failed:", String(err));
+    return {};
+  }
+}
+
 /** mapped -> label, unmapped -> the raw org id (so you can copy it into ORG_NAMES)
  * @param {Record<string, string>} orgNames @param {string|undefined} orgId */
 const accountLabel = (orgNames, orgId) => {
@@ -459,9 +508,10 @@ function findError(d, obj) {
  * @param {any} ev  parsed InstaBox event
  * @param {Env} env
  * @param {AccountsData} accounts
+ * @param {any} [machineRow]
  * @returns {View}
  */
-function buildView(ev, env, accounts) {
+function buildView(ev, env, accounts, machineRow = null) {
   const type = String(ev.type ?? "");
   const meta = metaFor(type);
   const d = ev.data ?? {};
@@ -505,6 +555,7 @@ function buildView(ev, env, accounts) {
     fields.push(field("State", stateText(d)));
     if (d.reason) fields.push(field("Why", esc(REASONS[d.reason] ?? d.reason)));
     fields.push(field("When", whenText(ev.createdAt)));
+    fields.push(field("Purpose", machineRow?.purpose ? esc(machineRow.purpose) : "not set"));
     body.push({ type: "section", fields });
     if (obj.metadata && Object.keys(obj.metadata).length > 0) {
       body.push({
@@ -1238,6 +1289,172 @@ async function runMenuAction(env, payload, requestedOp, base) {
   return replyCard(responseUrl, "in_channel", card, base);
 }
 
+/**
+ * Parses `/note <account label> <text>` (with optional `project=... | purpose` split at first ` | `).
+ * Strips control chars and limits purpose to 300 chars.
+ * @param {unknown} rawText
+ * @returns {{ labelInput: string, project: string | null, purpose: string } | { error: string }}
+ */
+function parseNoteCommand(rawText) {
+  const cleaned = String(rawText ?? "").replace(/[\x00-\x1F\x7F]/g, "").trim();
+  const spaceIdx = cleaned.search(/\s/);
+  if (!cleaned || spaceIdx < 0) {
+    return { error: "Usage: `/note <account> <purpose>` or `/note <account> project=<name> | <purpose>`" };
+  }
+  const labelInput = cleaned.slice(0, spaceIdx).trim();
+  const rest = cleaned.slice(spaceIdx + 1).trim();
+  if (!rest) return { error: "Note text cannot be empty." };
+
+  let project = null;
+  let purpose = rest;
+  const sepIdx = rest.indexOf(" | ");
+  if (sepIdx >= 0) {
+    const rawProj = rest.slice(0, sepIdx).trim().replace(/^project\s*=\s*/i, "").trim();
+    project = rawProj ? rawProj.slice(0, 100) : null;
+    purpose = rest.slice(sepIdx + 3).trim();
+  }
+  if (!purpose) return { error: "Purpose text cannot be empty." };
+  if (purpose.length > 300) purpose = purpose.slice(0, 300);
+  return { labelInput, project, purpose };
+}
+
+/**
+ * Resolves an account label (case-insensitive) or orgId from AccountsData.
+ * @param {AccountsData} accountsData @param {string} input
+ * @returns {{ orgId: string | null, label: string | null, validLabels: string[] }}
+ */
+function resolveAccountByLabel(accountsData, input) {
+  const needle = input.trim().toLowerCase();
+  const entries = Object.entries(accountsData.orgNames);
+  const validLabels = entries.map(([, l]) => String(l).trim()).filter(Boolean);
+
+  for (const [orgId, label] of entries) {
+    if (String(label).trim().toLowerCase() === needle || orgId.toLowerCase() === needle) {
+      return { orgId, label: String(label).trim(), validLabels };
+    }
+  }
+  for (const orgId of Object.keys(accountsData.keys)) {
+    if (orgId.toLowerCase() === needle) {
+      return { orgId, label: accountLabel(accountsData.orgNames, orgId), validLabels };
+    }
+  }
+  return { orgId: null, label: null, validLabels };
+}
+
+/**
+ * Handles `/note <account> <text>` slash command.
+ * @param {URLSearchParams} form @param {Env} env @param {AccountsData} accountsData
+ * @returns {Promise<{ response_type: string, text: string }>}
+ */
+async function handleNoteCommand(form, env, accountsData) {
+  if (!env.DB) return { response_type: "ephemeral", text: "Database (DB) is not configured." };
+
+  const parsed = parseNoteCommand(form.get("text"));
+  if ("error" in parsed) return { response_type: "ephemeral", text: parsed.error };
+
+  const resolved = resolveAccountByLabel(accountsData, parsed.labelInput);
+  if (!resolved.orgId || !resolved.label) {
+    const list = resolved.validLabels.length ? resolved.validLabels.join(", ") : "none";
+    return { response_type: "ephemeral", text: `Unknown account "${esc(parsed.labelInput)}". Valid labels: ${esc(list)}.` };
+  }
+
+  let machineId = "";
+  let machineName = "";
+  try {
+    const { results } = await env.DB.prepare(
+      "SELECT machine_id, name FROM machines WHERE org_id = ? ORDER BY last_seen DESC LIMIT 1"
+    ).bind(resolved.orgId).all();
+    if (results?.[0]?.machine_id) {
+      machineId = String(results[0].machine_id);
+      machineName = String(results[0].name ?? machineId);
+    }
+  } catch (err) {
+    console.error("machine lookup failed:", String(err));
+  }
+
+  if (!machineId && accountsData.keys[resolved.orgId]) {
+    try {
+      const listed = await instabox(env, accountsData.keys[resolved.orgId], "GET", "/v1/machines?limit=20");
+      const first = Array.isArray(listed.data?.machines) ? listed.data.machines[0] : null;
+      if (first?.id) {
+        machineId = String(first.id);
+        machineName = String(first.name ?? machineId);
+      }
+    } catch (err) {
+      console.error("InstaBox API machine lookup failed:", String(err));
+    }
+  }
+
+  if (!machineId) {
+    return { response_type: "ephemeral", text: `No machine found for *${esc(resolved.label)}* yet.` };
+  }
+
+  const now = new Date().toISOString();
+  const userId = String(form.get("user_id") ?? "slack");
+  try {
+    await env.DB.prepare(
+      `INSERT INTO machines (machine_id, org_id, name, purpose, project, first_seen, last_seen, updated_by, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(machine_id) DO UPDATE SET
+         org_id = excluded.org_id,
+         name = COALESCE(excluded.name, machines.name),
+         purpose = excluded.purpose,
+         project = COALESCE(excluded.project, machines.project),
+         updated_by = excluded.updated_by,
+         updated_at = excluded.updated_at`
+    ).bind(machineId, resolved.orgId, machineName || null, parsed.purpose, parsed.project, now, now, userId, now).run();
+  } catch (err) {
+    console.error("save note failed:", String(err));
+    return { response_type: "ephemeral", text: "Failed to save note to D1." };
+  }
+
+  const projPart = parsed.project ? `[${esc(parsed.project)}] ` : "";
+  return {
+    response_type: "ephemeral",
+    text: `Saved note for *${esc(resolved.label)}* (\`${safeCode(machineName)}\`): ${projPart}${esc(parsed.purpose)}`,
+  };
+}
+
+/**
+ * Handles `/machines` slash command: lists tracked machines with project, purpose, and last started.
+ * @param {Env} env @param {AccountsData} accountsData
+ * @returns {Promise<{ response_type: string, text: string, blocks?: any[] }>}
+ */
+async function handleMachinesCommand(env, accountsData) {
+  if (!env.DB) return { response_type: "ephemeral", text: "Database (DB) is not configured." };
+
+  /** @type {any[]} */
+  let rows = [];
+  try {
+    const { results } = await env.DB.prepare(
+      "SELECT machine_id, org_id, name, purpose, project, last_started, last_seen FROM machines ORDER BY last_seen DESC LIMIT 20"
+    ).all();
+    rows = Array.isArray(results) ? results : [];
+  } catch (err) {
+    console.error("machines list failed:", String(err));
+    return { response_type: "ephemeral", text: "Failed to read machines from D1." };
+  }
+
+  if (rows.length === 0) return { response_type: "ephemeral", text: "No machines recorded yet." };
+
+  const blocks = rows.slice(0, 20).map((row) => {
+    const acct = accountLabel(accountsData.orgNames, row.org_id);
+    const mName = String(row.name ?? row.machine_id);
+    const proj = row.project ? esc(row.project) : "-";
+    const purpose = row.purpose ? esc(row.purpose) : "_no purpose_";
+    const started = row.last_started ? whenText(row.last_started) : "never";
+    return {
+      type: "section",
+      text: {
+        type: "mrkdwn",
+        text: cut(`*${esc(acct)}* · \`${safeCode(mName)}\`\nProject: ${proj} · Purpose: ${purpose} · Last started: ${started}`, MAX_TEXT),
+      },
+    };
+  });
+
+  return { response_type: "ephemeral", text: "Tracked machines", blocks };
+}
+
 /** /menu slash command: reply (within 3 s) with the panel, visible only to the caller.
  * 
  * @param {URLSearchParams} form @param {Env} env @returns {Promise<Response>} */
@@ -1247,8 +1464,11 @@ async function handleSlashCommand(form, env) {
   const denied = authorize(env, form.get("user_id") ?? "", form.get("channel_id") ?? "");
   if (denied) return json({ response_type: "ephemeral", text: denied });
   const accountsData = await loadAccounts(env);
+  const command = String(form.get("command") ?? "");
+  if (command === "/note") return json(await handleNoteCommand(form, env, accountsData));
+  if (command === "/machines") return json(await handleMachinesCommand(env, accountsData));
   if (menuAccounts(accountsData).length === 0) return json({ response_type: "ephemeral", text: "No account has an API key stored yet. Add one with scripts/add-account.mjs." });
-  const blocks = buildCommandPanel(accountsData, String(form.get("command") ?? ""));
+  const blocks = buildCommandPanel(accountsData, command);
   if (!blocks) return json({ response_type: "ephemeral", text: "Unknown command." });
   return json({ response_type: "ephemeral", text: "InstaBox control", blocks });
 }
@@ -1298,8 +1518,8 @@ async function postToSlack(url, payload) {
 }
 
 /** InstaBox webhook -> Slack alert card
- * @param {Request} req @param {Env} env @param {URL} url @returns {Promise<Response>} */
-async function handleInstaboxWebhook(req, env, url) {
+ * @param {Request} req @param {Env} env @param {URL} url @param {Ctx} ctx @returns {Promise<Response>} */
+async function handleInstaboxWebhook(req, env, url, ctx) {
   if (!env.SLACK_URL) return new Response("worker not configured", { status: 500 });
 
   // 1) parse body first to read orgId, then verify signature
@@ -1324,8 +1544,27 @@ async function handleInstaboxWebhook(req, env, url) {
     return new Response("bad json", { status: 400 });
   }
 
-  // 2) build + send (container card first, classic blocks if Slack refuses it)
-  const view = buildView(event, env, accounts);
+  // 2) auto-capture machine metadata in background + fetch notes for sandbox events
+  const evType = String(event.type ?? "");
+  const sandbox = event.data?.sandbox;
+  const orgId = typeof event.orgId === "string" ? event.orgId : "";
+  const sandboxId = typeof sandbox?.id === "string" ? sandbox.id : "";
+  let machineRow = null;
+  if (evType.startsWith("sandbox.") && ORG_ID.test(orgId) && MACHINE_ID.test(sandboxId)) {
+    const now = typeof event.createdAt === "string" ? event.createdAt : new Date().toISOString();
+    ctx.waitUntil(upsertMachineOnWebhook(env, {
+      machineId: sandboxId,
+      orgId,
+      name: typeof sandbox?.name === "string" ? sandbox.name : null,
+      isStarted: evType === "sandbox.started",
+      now,
+    }));
+    const notesMap = await getNotes(env, [sandboxId]);
+    machineRow = notesMap[sandboxId] ?? null;
+  }
+
+  // 3) build + send (container card first, classic blocks if Slack refuses it)
+  const view = buildView(event, env, accounts, machineRow);
   const iconBase = (env.PUBLIC_URL ?? url.origin).replace(/\/$/, "");
 
   // incoming webhook: container card first, classic blocks if Slack refuses it
@@ -1373,7 +1612,7 @@ export default {
     if (req.method !== "POST") return new Response("method not allowed", { status: 405 });
 
     if (url.pathname === "/slack") return handleSlackInteraction(req, env, ctx);
-    return handleInstaboxWebhook(req, env, url);
+    return handleInstaboxWebhook(req, env, url, ctx);
   }
 };
 
@@ -1395,6 +1634,12 @@ export const __test = {
   EVENT_CATALOG,
   accountLabel,
   menuAccounts,
+  upsertMachineOnWebhook,
+  getNotes,
+  parseNoteCommand,
+  resolveAccountByLabel,
+  handleNoteCommand,
+  handleMachinesCommand,
 };
 
 
