@@ -1,0 +1,6 @@
+.dev.vars
+.env*
+*.secrets.json
+accounts.local.json
+node_modules
+.wrangler

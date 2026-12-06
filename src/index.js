@@ -1,0 +1,1198 @@
+// =============================================================================
+//  InstaBox <-> Slack relay   (Cloudflare Worker)
+//
+//  Alerts:   InstaBox webhook --POST /--------> this Worker --> Slack incoming webhook
+//  Actions:  Slack button click --POST /slack--> this Worker --> InstaBox API (start/stop/...)
+//  Panel:    /menu (same /slack URL) -> tick accounts -> Status, Start, Stop, Pause, Resume, Wake,
+//            SSH 24h, Snapshots, Save snapshot.  Needs keys with machines:write + images:write.
+//
+//  Cloudflare variables (Settings -> Variables and Secrets):
+//    SLACK_URL              Slack incoming-webhook URL                       (use type Secret)
+//    WHSEC_LIST             InstaBox signing secrets, comma separated        (use type Secret)
+//    ORG_NAMES              org id -> label.  JSON {"org_a":"E27"} or "org_a=E27,org_b=Fin"
+//    -- action buttons (all optional; buttons only appear when all are set) --
+//    INSTABOX_KEYS          org id -> InstaBox API key (machines:write).     (type Secret)
+//                           JSON {"org_a":"ibk_..."}  (empty value = no buttons for that account)
+//    SLACK_SIGNING_SECRET   Slack app signing secret                         (type Secret)
+//    SLACK_ALLOWED_USERS    who may click: JSON ["U012..."] or "U012,U034"
+//    SLACK_ALLOWED_CHANNEL  the only channel id where clicks are accepted
+//    -- optional --
+//    PUBLIC_URL             icon base URL override (default: this Worker's own origin)
+//    INSTABOX_API_URL       default https://api.instabox.sh
+//
+//  Sections:
+//    1. Types              6. Slack renderers (container + classic fallback)
+//    2. Settings           7. Icons (served at /icon/<name>.png)
+//    3. Signature checks   8. Action buttons (what to offer per state)
+//    4. Text + config      9. Slack interactions (button clicks)
+//    5. Event view-model  10. Request handler
+//    (section 9 also serves the slash commands: /menu /ssh /mstatus /start /stop /resume /wake)
+// =============================================================================
+
+// ------------------------------- 1. TYPES ------------------------------------
+
+/**
+ * @typedef {Object} Env
+ * @property {string} [SLACK_URL]
+ * @property {string} [WHSEC_LIST]
+ * @property {unknown} [ORG_NAMES]
+ * @property {unknown} [INSTABOX_KEYS]
+ * @property {string} [SLACK_SIGNING_SECRET]
+ * @property {unknown} [SLACK_ALLOWED_USERS]
+ * @property {string} [SLACK_ALLOWED_CHANNEL]
+ * @property {string} [PUBLIC_URL]
+ * @property {string} [INSTABOX_API_URL]
+ */
+
+/** @typedef {{ waitUntil(promise: Promise<any>): void }} Ctx */
+
+/**
+ * @typedef {Object} EventMeta
+ * @property {string} title
+ * @property {string} icon        icon file name (without .png)
+ * @property {"sandbox"|"snapshot"|"test"} kind
+ * @property {boolean} collapsed  card starts collapsed?
+ */
+
+/**
+ * @typedef {Object} View
+ * @property {string} title
+ * @property {string} subtitle
+ * @property {string} icon
+ * @property {boolean} collapsed
+ * @property {any[]} body         child blocks shown when expanded (incl. buttons)
+ * @property {any} footer         context block with the ids
+ * @property {string} fallback    plain text for notifications
+ */
+
+// ------------------------------ 2. SETTINGS ----------------------------------
+
+const MAX_TITLE = 150;      // Slack limit: container title / subtitle
+const MAX_TEXT = 3000;      // Slack limit: section text
+const FOOTER_LABEL_WIDTH = 8;
+const DEFAULT_API_URL = "https://api.instabox.sh";
+
+/** @type {Record<string, EventMeta>} */
+const EVENT_CATALOG = {
+  "sandbox.created":   { title: "Sandbox created",   icon: "created",   kind: "sandbox",  collapsed: true },
+  "sandbox.started":   { title: "Sandbox started",   icon: "started",   kind: "sandbox",  collapsed: true },
+  "sandbox.stopped":   { title: "Sandbox stopped",   icon: "stopped",   kind: "sandbox",  collapsed: true },
+  "sandbox.suspended": { title: "Sandbox suspended", icon: "suspended", kind: "sandbox",  collapsed: true },
+  "sandbox.error":     { title: "Sandbox ERROR",     icon: "error",     kind: "sandbox",  collapsed: false },
+  "sandbox.deleted":   { title: "Sandbox deleted",   icon: "deleted",   kind: "sandbox",  collapsed: true },
+  "snapshot.created":  { title: "Snapshot created",  icon: "snapshot",  kind: "snapshot", collapsed: true },
+  "snapshot.failed":   { title: "Snapshot FAILED",   icon: "error",     kind: "snapshot", collapsed: false },
+  "snapshot.deleted":  { title: "Snapshot deleted",  icon: "deleted",   kind: "snapshot", collapsed: true },
+  "webhook.test":      { title: "Webhook test OK",   icon: "test",      kind: "test",     collapsed: false },
+};
+
+/** events whose payload carries an error text */
+const FAILURE_EVENTS = new Set(["sandbox.error", "snapshot.failed"]);
+
+/** @type {Record<string, string>} */
+const REASONS = {
+  user: "You (manual)",
+  idle: "Idle auto-pause",
+  archive: "Archived",
+  wake: "Woken by activity",
+  admin: "Admin",
+  system: "System (crash / server)",
+};
+
+/**
+ * Buttons: name -> InstaBox endpoint (POST /v1/machines/{id}/<path>) and look.
+ * @type {Record<string, { path: string, label: string, style?: string, confirm?: string }>}
+ */
+const ACTIONS = {
+  start:  { path: "start",   label: "Start",  style: "primary" },
+  stop:   { path: "stop",    label: "Stop",   style: "danger", confirm: "The machine shuts down. Memory and running processes are lost; files stay." },
+  pause:  { path: "suspend", label: "Pause" },
+  resume: { path: "resume",  label: "Resume", style: "primary" },
+  wake:   { path: "wake",    label: "Wake",   style: "primary" },
+};
+
+/** card buttons: the machine actions plus the SSH shortcut (not a machine endpoint)
+ * @type {Record<string, { path?: string, label: string, style?: string, confirm?: string }>} */
+const CARD_ACTIONS = { ...ACTIONS, ssh: { label: "SSH 1h" } };
+
+/** order of the machine names in the pickers (others follow in INSTABOX_KEYS order) */
+const ACCOUNT_ORDER = ["E02", "E06", "E20", "E27", "E38", "FIN", "VPN", "S555"];
+
+const MACHINE_ID = /^m_[a-z0-9]+$/;
+const ORG_ID = /^org_[a-z0-9]+$/;
+
+// --------------------------- 3. SIGNATURE CHECKS -----------------------------
+
+/** @param {string} b64 */
+const b64ToBytes = (b64) => Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+
+/** @param {ArrayBuffer} buf */
+const toHex = (buf) => Array.from(new Uint8Array(buf), (b) => b.toString(16).padStart(2, "0")).join("");
+
+/** constant-time string compare @param {string} a @param {string} b */
+const safeEqual = (a, b) => {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+};
+
+/**
+ * InstaBox -> Worker: Standard Webhooks scheme (HMAC-SHA256, base64).
+ * @param {string} body raw request body
+ * @param {Headers} headers
+ * @param {string[]} secrets list of whsec_... values; any one may match
+ */
+async function isValidSignature(body, headers, secrets) {
+  const id = headers.get("webhook-id");
+  const timestamp = headers.get("webhook-timestamp");
+  const signatures = headers.get("webhook-signature");
+  if (!id || !timestamp || !signatures) return false;
+  if (Math.abs(Date.now() / 1000 - Number(timestamp)) > 300) return false; // 5 min window
+
+  const given = signatures.split(" ").filter((s) => s.startsWith("v1,")).map((s) => s.slice(3));
+  const signedContent = new TextEncoder().encode(`${id}.${timestamp}.${body}`);
+
+  for (const secret of secrets) {
+    try {
+      const key = await crypto.subtle.importKey(
+        "raw",
+        b64ToBytes(secret.replace(/^whsec_/, "")),
+        { name: "HMAC", hash: "SHA-256" },
+        false,
+        ["sign"]
+      );
+      const mac = await crypto.subtle.sign("HMAC", key, signedContent);
+      const expected = btoa(String.fromCharCode(...new Uint8Array(mac)));
+      if (given.some((g) => safeEqual(g, expected))) return true;
+    } catch {
+      // malformed secret in WHSEC_LIST: skip it and try the next one
+    }
+  }
+  return false;
+}
+
+/**
+ * Slack -> Worker: "v0:<timestamp>:<raw body>" signed with the app's signing secret.
+ * @param {string} rawBody @param {Headers} headers @param {string} signingSecret
+ */
+async function isValidSlackSignature(rawBody, headers, signingSecret) {
+  const timestamp = headers.get("x-slack-request-timestamp");
+  const signature = headers.get("x-slack-signature");
+  if (!timestamp || !signature) return false;
+  if (Math.abs(Date.now() / 1000 - Number(timestamp)) > 300) return false; // replay guard
+
+  const key = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(signingSecret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"]
+  );
+  const mac = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(`v0:${timestamp}:${rawBody}`));
+  return safeEqual(signature, `v0=${toHex(mac)}`);
+}
+
+// --------------------------- 4. TEXT + CONFIG HELPERS ------------------------
+
+/** escape Slack mrkdwn control characters @param {unknown} s */
+const esc = (s) => String(s ?? "-").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+
+/**
+ * safe to put inside inline code or code blocks (no stray backticks)
+ * @param {unknown} s
+ */
+const safeCode = (s) => esc(s).replace(/`/g, "'");
+
+/** @param {string} s @param {number} n */
+const cut = (s, n) => (s.length > n ? s.slice(0, n - 1) + "…" : s);
+
+/** @param {string} label @param {string} value */
+const field = (label, value) => ({ type: "mrkdwn", text: `*${label}*\n${value}` });
+
+/** Slack renders this in the reader's own timezone @param {string|undefined} iso */
+function whenText(iso) {
+  const ms = iso ? new Date(iso).getTime() : Date.now();
+  const unix = Math.floor((Number.isNaN(ms) ? Date.now() : ms) / 1000);
+  return `<!date^${unix}^{date_short_pretty} at {time_secs}|${esc(iso ?? "now")}>`;
+}
+
+/**
+ * Reads a "map" setting. Accepts a JSON object (already parsed or as text)
+ * or the comma form "key=value,key2=value2".
+ * @param {unknown} value @returns {Record<string, string>}
+ */
+function parseMap(value) {
+  /** @type {Record<string, string>} */
+  const map = {};
+  if (!value) return map;
+  if (typeof value === "object") {
+    for (const [k, v] of Object.entries(value)) map[k] = String(v ?? "").trim();
+    return map;
+  }
+  const text = String(value).trim();
+  if (text.startsWith("{")) {
+    try {
+      return parseMap(JSON.parse(text));
+    } catch {
+      return map;
+    }
+  }
+  for (const part of text.split(",")) {
+    const i = part.indexOf("=");
+    if (i < 1) continue;
+    map[part.slice(0, i).trim()] = part.slice(i + 1).trim();
+  }
+  return map;
+}
+
+/**
+ * Reads a "list" setting: JSON array (parsed or text) or "a,b,c".
+ * @param {unknown} value @returns {string[]}
+ */
+function parseList(value) {
+  if (!value) return [];
+  if (Array.isArray(value)) return value.map((v) => String(v).trim()).filter(Boolean);
+  const text = String(value).trim();
+  if (text.startsWith("[")) {
+    try {
+      return parseList(JSON.parse(text));
+    } catch {
+      return [];
+    }
+  }
+  return text.split(",").map((s) => s.trim()).filter(Boolean);
+}
+
+/** mapped -> label, unmapped -> the raw org id (so you can copy it into ORG_NAMES)
+ * @param {Env} env @param {string|undefined} orgId */
+const accountLabel = (env, orgId) => {
+  const name = parseMap(env.ORG_NAMES)[orgId ?? ""];
+  return name ? name.toUpperCase() : (orgId ?? "unknown org"); // unmapped: raw id, so it can be copied
+};
+
+// ------------------------- 5. EVENT VIEW-MODEL --------------------------------
+// Turns the raw InstaBox event into plain "what to show". The renderers below
+// decide the final Slack layout.
+
+/** @param {string} type @returns {EventMeta} */
+function metaFor(type) {
+  const known = EVENT_CATALOG[type];
+  if (known) return known;
+  return {
+    title: type || "Unknown event",
+    icon: "info",
+    kind: type.startsWith("snapshot.") ? "snapshot" : "sandbox",
+    collapsed: false,
+  };
+}
+
+/** "`prev` → *state*" @param {any} d */
+function stateText(d) {
+  if (!d.state) return "-";
+  return d.previousState ? `\`${safeCode(d.previousState)}\` → *${esc(d.state)}*` : `*${esc(d.state)}*`;
+}
+
+/** "prev → state" (plain) @param {any} d */
+function statePlain(d) {
+  if (!d.state) return "";
+  return d.previousState ? `${d.previousState} → ${d.state}` : String(d.state);
+}
+
+/** @param {any} value @returns {string} */
+const asText = (value) => (typeof value === "string" ? value : JSON.stringify(value));
+
+/** @param {any} d @param {any} obj */
+function findError(d, obj) {
+  return d.error ?? d.lastError ?? obj.lastError ?? null;
+}
+
+/**
+ * @param {any} ev  parsed InstaBox event
+ * @param {Env} env
+ * @returns {View}
+ */
+function buildView(ev, env) {
+  const type = String(ev.type ?? "");
+  const meta = metaFor(type);
+  const d = ev.data ?? {};
+  const isSnapshot = meta.kind === "snapshot";
+  const isTest = meta.kind === "test";
+  const obj = (isSnapshot ? d.snapshot : d.sandbox) ?? {};
+  const name = obj.name ?? obj.id ?? "unknown";
+  const account = accountLabel(env, ev.orgId);
+
+  /** @type {any[]} */
+  const fields = [];
+  /** @type {any[]} */
+  const body = [];
+  /** @type {string[]} */
+  const subtitleParts = [account];
+
+  if (isTest) {
+    subtitleParts.push("relay working");
+    body.push({
+      type: "section",
+      text: { type: "mrkdwn", text: "*Relay is working.* Events from this account will show up here." },
+      fields: [field("When", whenText(ev.createdAt))],
+    });
+  } else if (isSnapshot) {
+    subtitleParts.push(String(name));
+    fields.push(field("Snapshot", `\`${safeCode(name)}\``));
+    if (obj.status && type !== "snapshot.deleted") {
+      fields.push(field("Status", `\`${safeCode(obj.status)}\``));
+      subtitleParts.push(String(obj.status));
+    }
+    if (obj.sourceSandboxId) fields.push(field("Source sandbox", `\`${safeCode(obj.sourceSandboxId)}\``));
+    fields.push(field("When", whenText(ev.createdAt)));
+    body.push({ type: "section", fields });
+    if (obj.description) {
+      body.push({ type: "section", text: { type: "mrkdwn", text: `*Description*\n${esc(obj.description)}` } });
+    }
+  } else {
+    subtitleParts.push(String(name));
+    if (d.state) subtitleParts.push(statePlain(d));
+    fields.push(field("Sandbox", `\`${safeCode(name)}\``));
+    fields.push(field("State", stateText(d)));
+    if (d.reason) fields.push(field("Why", esc(REASONS[d.reason] ?? d.reason)));
+    fields.push(field("When", whenText(ev.createdAt)));
+    body.push({ type: "section", fields });
+    if (obj.metadata && Object.keys(obj.metadata).length > 0) {
+      body.push({
+        type: "section",
+        text: { type: "mrkdwn", text: cut(`*Metadata*\n\`\`\`${safeCode(JSON.stringify(obj.metadata))}\`\`\``, MAX_TEXT) },
+      });
+    }
+  }
+
+  // error details (only on failure events, or whenever an error text exists)
+  const errorValue = findError(d, obj);
+  if (FAILURE_EVENTS.has(type) || errorValue) {
+    const detail = errorValue ? safeCode(asText(errorValue)) : "no error text in payload";
+    body.push({
+      type: "section",
+      text: { type: "mrkdwn", text: cut(`*What went wrong*\n\`\`\`${detail}\`\`\``, MAX_TEXT) },
+    });
+  }
+
+  // action buttons (only when the account has a key and the click handler is set up)
+  const buttons = buildActionsBlock(env, ev.orgId, obj.id, name, account, actionNamesFor(type, d));
+  if (buttons) body.push(buttons);
+
+  return {
+    title: cut(meta.title, MAX_TITLE),
+    subtitle: cut(subtitleParts.join("  ·  "), MAX_TITLE),
+    icon: meta.icon,
+    collapsed: meta.collapsed,
+    body,
+    footer: buildFooter(ev, type, isSnapshot, obj),
+    fallback:
+      `${meta.title}: ${isTest ? "test" : name} [${account}]` + (d.state ? ` (${statePlain(d)})` : ""),
+  };
+}
+
+/** aligned "key : value" lines, easy to copy
+ * @param {any} ev @param {string} type @param {boolean} isSnapshot @param {any} obj */
+function buildFooter(ev, type, isSnapshot, obj) {
+  /** @type {[string, unknown][]} */
+  const rows = [
+    ["type", type],
+    [isSnapshot ? "snapshot" : "sandbox", obj.id],
+    ["org", ev.orgId],
+    ["event", ev.id],
+  ];
+  const lines = rows
+    .filter(([, value]) => value)
+    .map(([label, value]) => `${label.padEnd(FOOTER_LABEL_WIDTH)}: ${safeCode(value)}`);
+  return { type: "context", elements: [{ type: "mrkdwn", text: `\`\`\`${lines.join("\n")}\`\`\`` }] };
+}
+
+// ------------------------- 6. SLACK RENDERERS --------------------------------
+
+/** Preferred: collapsible container card with a status icon.
+ * @param {View} view @param {string} iconUrl */
+function renderContainer(view, iconUrl) {
+  return {
+    text: view.fallback,
+    blocks: [
+      {
+        type: "container",
+        title: { type: "plain_text", text: view.title },
+        subtitle: { type: "plain_text", text: view.subtitle },
+        icon: { type: "image", image_url: iconUrl, alt_text: view.title },
+        is_collapsible: true,
+        default_collapsed: true, // every container starts collapsed
+        child_blocks: [...view.body, view.footer],
+      },
+    ],
+  };
+}
+
+/** Fallback if Slack rejects the container block: ordinary blocks, same content.
+ * @param {View} view */
+function renderClassic(view) {
+  return {
+    text: view.fallback,
+    blocks: [
+      { type: "header", text: { type: "plain_text", text: view.title } },
+      { type: "section", text: { type: "mrkdwn", text: `_${esc(view.subtitle)}_` } },
+      ...view.body,
+      view.footer,
+    ],
+  };
+}
+
+// ----------------------------- 7. ICONS ---------------------------------------
+// Small PNG status icons, served from this Worker so Slack can load them.
+
+/** @type {Record<string, string>} */
+const ICONS_B64 = {
+  started:
+    "iVBORw0KGgoAAAANSUhEUgAAAEAAAABABAMAAABYR2ztAAAAMFBMVEUttXwAAAD4/PowvIExtXoxw4YttnwA//8ttXwA/39V/6oAf38xvIRkyZ+o4MkuvIA7LSr5AAAAEHRSTlP+AP/6D/+YAV8CAwIo//9mBPfLUgAAAslJREFUeNqNVV1IVEEU/u7M3XR1rR10Fay1ZSnqZeUuaQiR2Y9P9eBqhQRBEgVGD0kvRUERSU9CEOhDCdprlCv5llRWQvlDV8VcBcU0csnUNJd+trvbw+56596dy3pehnPON+d8M3POHMrsSbk84eiPDwO4+OHt6qHllJkgKY3t0RNlSwpAP5b1dw20puwSS6xUq+ypeZo0lkffuRU16bADAHLOxJcLXqV2fV0MjUbag3wEZcI9CF7qSh9oHIBiNQqj1KxC1VPc8jtCJsC0a/ofAIAxxq4XKkgT2tDGGGNgjBVJFyCQ084mxhgBsOZaFAG6AjsByAAqdj0UAaKRuwmS9Ht+SATA1KnsMGSg5csNoR/RX5MAtcd7FxbEAGRtD2UTyHfcFn6M7q0CQctK0AoQXZkEinopLEUZbKLbnhwLWQKW/lTgSpWul6Yh5CwyUq2r6z4z4GQeejgKXu+8mcRxqWCHqgOAGdOTVhLiMVi8qkElHqnqhyECHISHUInAuAXrGq9pIEfNxCOzvFZG5tLOfoRXSkgs/f54orMS5XJ6kytHVCGa4Ak4oioRPlJEv3MxAJH5DAAczADI3bgMWeh36PuIsOAec8c8J/A/03t5iywg0cf1gYeUpBPk+2SOxrnHYwAQm+LRYQLT3+FwGkoO5JPH6gAAQM6SmKE+MGMMGJslHWO84aWJsC8Hh5u5evCZGdUXZGw9FBfWWHe3raEzY/uDdTZbA+qLGcFVZpnDxvaA2mN9ktUn5v/5OptAaqm1irB70glqx4uBavEnZNsnhyEDms8lDhB4riWK9n23kKYt92ayaLd+E4YIdDmTZf/3WrdooOTe69iYWbfXhoNpDD//3tRQSxS15ssvN/rr/GMqP1jX6pdchWE9f233+KPg5kZzqm+0xjf2PFqnALRcGbnvblXN3d123tYzlK8Cmn/oQGD/pZT9P5RbygZoKMnlAAAAAElFTkSuQmCC",
+  stopped:
+    "iVBORw0KGgoAAAANSUhEUgAAAEAAAABABAMAAABYR2ztAAAAMFBMVEXT1NiWmZ+Kj5h/f3+Lj5j///+Ok5x/f7F/f/9Vqqq9wMWJjpcAAAD+/v6MkZqTmaNI64tiAAAAEHRSTlP/FpgDYAHXBQID//4A//z/S4qjsQAAAqtJREFUeNqNlkFIFGEUx//z5kuZRJlDHaJAQYRSNjd2a9UkFrxkpFiXSiMKuunWhoZYFy9WoNGECHXqklmHQiqyqGgUDYMd2GUPQRAUKQURTHoYN2fdDs63O64zX73Tx/f/zfvem+/NeyMl4NjwZetYRetgeqWnclV7dIJvM74Yujo39kk1DTQYub62Z61Tzr7keLCUw53aryQAQN5ndQ3HtQ2AdffFZzvJvUGOVt/v19xA/EadSwfkaHu/4gKstQtv3Dogh2urtEKQH2YS+gYdWWN+AQBAADByYLJIB+yy8684kJmNvcUmS7xv1hxg9EECHmZ073GAhZjuBdjvD61nYeUaPQGwmKqBAadCPZ467HkDkBLWWsDwBhDaW6UR1i6V++hIlX4BQ1dI9wPslAHKbL8HX/tzXCP7drk/kNqhS6ffJfk1hQo34WzJy9uYHuZ6sJCMzMEWg+2s5JvpxbPOcutv03lq6ak0Xcs91GTzHjI/nLV8hiSVnxBwRc8XkkrPTQgsd5AeQmhXKJgU6VmZvoo9VFBODJgUFQOMOsTAFgqIgTQlxUCW8A+joFiXKS0GAjQpBlZJFwM2SWJApUoxsERJYRpylk6KPVyjo6pIl+Yox0su6aq9knzJmVIk0uYct3IkD3QPOldUd5Mt8pLK7n9diI1fYUW769OTg16fnjQtNfq/TBYziV1c9k+i/nuUSn+e8wdKnsQJ499865bVd4FAt3zPqM9UgUHp8GuDKBkvAwMmfBtpg6pBSgDx5RFPIJJS1nv1rlHPMFnTjNPMY51hzz479tEBSptHWzbr4abZeH5m6TOPi+NkNQssP5IQ6Q0XVZ4cauhzTV4lPsaCRWNxQikMNeD6nWoWdOvVAwP/OZr5cFeGXs7tnm8xDYSkXO/U5uHu+3vwF7F452xKL6ewAAAAAElFTkSuQmCC",
+  suspended:
+    "iVBORw0KGgoAAAANSUhEUgAAAEAAAABABAMAAABYR2ztAAAAMFBMVEVUpv9Oo/9Knv8A//9Knv8tf//R5v90f/8AAP87sv9///+Xx/8/mf9Jnf8AAAD8/f+g2vW/AAAAEHRSTlP5FZgBYAP/AwEEAv///gD/pkxOZQAAAmhJREFUeNqVlk1oE0EUx//7HCu1jBWlB6Gidf0gWnVJCyKaWD9AxAqhl4BS7KV4ELQHUTwUPHhRPMSDB1vUUFHIwQ8oHgSVkK30koRFixddDPgBpaakDCUmxsbDZuMm3Z3V/2WYeb/9vzezy7xV5lHTyRfFvWvmoGNg08bYozP2smIDR1+r7TnAhApQu7ntYxNQbN3+A2ZtUcXhJyOxBqAUnZnnhm0LoXWlxkcAAGStXHnsjIMbn8+fczr8+nko74gDEMHOa5G6Q/nt2aY4ePZ7f7wODPQmm+IArxzrsIHFr2ETy2TOhCM1IDqVh4uyp4YtoLw1bLgBfOZIHCDg93VXAyB7wgAYsH+L4Q7wD5MAoaQn4aFKKAZC+Tb3AozWOBhCXhkAbppgiz3P4KlKb4CW/mZQVQ0AhKrWc2zIUfRA/f1Uq7MaIB5Uqzl77eGwcn/iXm0SLAALeZQCwIJ9Mju+0cskJKrcoptcBhgJUiDVWtojB94TN2RxbpAqd+ihnBxYIvjI38GQA5xCckD3d/AtUpPHBelyIOTvsNmnBP8ifR1MOZAhIa1SaPRO7rCbqnKgQJeFLK5F2fHZ5mecE3aJxky7yjSADLDaGqwaM2Msoeyyt6wAJsCtwdJggdGFehFmwwAAWkeAtWX6vGtkaU7Qg55HJdQQCC0XPTeqFYfAsGqfZw6mcxAwPeGRQ+wcBRiw4up6dyD4JQEQ0PIp5Wohut8MWbd94qCrRXByvNYO2jpTLpeA2p16bnecp+m+ZUkEezX3700NK0enGj89ofVPR5x988bpdU5CaF137v5fa/Zv7p6/B38AynnVsbl5lEwAAAAASUVORK5CYII=",
+  error:
+    "iVBORw0KGgoAAAANSUhEUgAAAEAAAABABAMAAABYR2ztAAAAMFBMVEXiHVrtEWPypb3hHVr/BQXhHln40Ny/AD/nUH5/AH+qAFX/AKr/AP/gHloAAAD+/f75svYDAAAAEHRSTlP7EP+YAWD/BP8CAwMB/gD/3zP4+QAAA1dJREFUeNqNlkFoHGUUx38zO0lI6VeEHHIIDYYxLSi7+VwJhsRpFPSkxWKhFwmN5FxczM2bNz1Il148SHBhEbEQCCyeZKEwptiD4WO3io0ZCSh42kV4zaYxbvEw3+zMbras77Jv33v8/+/N9//mjdPG2o27J4XZ/TAIN2bzpRt3k7CTFFzfrt3e1gYQdWn64aV9G/fs78n25SeIaINo9RMb++VSH4K03qqjI1vtK174vmgAcOPQ1nSdIMkThRx89IBMwcnG2wSGnqmQr18tpxSd5dWqyuQB0T+fv1VJmlzbfXEgjzKna78kU3SiqxIxYMrP/b5eiXtY2zWKM2a6a/fjJjvB1UGCmGS3uQ5OG3EvRgwz/8qhwYNg1QzNo744D05b+FcPrxD1BsaFov8sBH8KXILAjuBn2O0gD0O8zuY78T+NJMMmrvp1adGdeC8uFz5FM+D68yXnzUc1BeCPn3xQicdNXf3DpjNbrMc93ikfT2MA4avy8V8x1uKBt/mhApClYyandgCCoy6T1c8NwOmSey1Kh2wEGiTMp4NGY84fyXO+U4a5HYU+6oKlwL/iPPd3rzOQGUJuGuj16zgX7yUSWjAwV2e+C3IhOd/H3uv2IJRqAo0LLACFRCAy5jaThsI9Dep514C0giRa8HpaUvoIaARAIexFjaNIxhRuxq7MZGKe0f0Q/QAoJ6M2C5EBAJw+vc53gbl6VlUuI8wzWYo8QCNLoTxSxQZHXQAVH6rV7cgx3d6UBEUDokFNhb1gzpUeWpgHCs1EF1a/br4f4PBpP0TDu2fpRBaAQsQ80EiOWz12xV4SPW5AWlr2NKh1y+zrkZJzn8Z5ealsdRDuaZisxm1Gh+6Onw5aCA2ooJk+J/905MUZefXcb+7HFGbis5LVSerKrY+dP7eT6y+9d13qvrbotHXShJ+Ky7qyeKCcthRb0TPE4r/cMi7sRXp4XqIWeCi9Gg4vCH4M1egXqQu5L/VQDsl9q8GFc2FNhlSIXsnbt311RcvZAp2rLtuVdM6vqTMQYlZeqSQ7q7pybZBE9Fh1OV2LJ/+8W8kuNSTozKyX0q03sfUdoc7mef9B6f8tVrua1fhvl58o0cogWhk+2Sqb/t09cf1R7bZSBpTpW+7OqM+D/wDMCH5vt8GZ9wAAAABJRU5ErkJggg==",
+  created:
+    "iVBORw0KGgoAAAANSUhEUgAAAEAAAABABAMAAABYR2ztAAAAMFBMVEU1xfAAAAD3/P4b4/Y1xfBMy/E1xvFn//89vvoAf38/v79Vqv8AAP8Af/9/f/9VqqqNvaE3AAAAEHRSTlP+AP8PmP9gAgkCBAMBAgIDbtdTsAAAAlpJREFUeNqtlk1oE0EUx/87u00atOrYgmAlrUHXHDxs6weIaDZWQQUlFDy2lPRcEMGj4MGjlIAnL8GLp4LUiyc/oh7sQXQJUm0lumrVKLEJGG2+NvWQj53Zzu4q+C67s+83b9/7M2/fShRt27cUDG+5D+DkUDh1abbzWOoA6vLHc5n2vXI0m0y370n7Glre29fxo/F4PJ3iI2wekJ+DtTHjoc5GuPaZ9+PB+TNshCCiGR6AcgWpLkAmi7fgtADdaXYANVfARouPpgHIIYBcf2cKgBVzsNRKcs90RuBHQz3RqmLT2f0Q2tPb84AcAllYFAPNQ1iAHMJE2BAD+PLKAmi4H6428oESWLvdge0GJDolEMkWq6aQyIx7hFqkIu2wOBUvYI5TU5OjfXnmwfjLrwOrzPpTlTQ1docBWOxaNklyQ4oJNgmVXIWnVYjkDWwju7yBJwQ+RjRvv0xMb6ApeMU8t7KLSGRZBevdd9iasPu2xt44ehM9blX4lvn/gLpvBE7SZlcMSc/Ypw31LIADgH3uFMXeNQcgAqDOSUmGfXIkhjdg+Ze54u0/Tta9gZLfqe6V86fZNCmAZ2z3lh1laECTK2LY0bw9CV6nuIb+G14pHBmRe4ei7loFKj9ABw+6Bxi7Swnk9+7AqgaJwv0jFaA1SBTBRsEFiOspEECZ0cV+5bUOKMCvezkxcGw00RoHxXRe1MJK9XupBawvLv0WALFTj9oDBcVJgViBcqH0N0OtdaqrqcvOABM31/5psJa/5Q6z/ukXszrfemvq259dvZTYneRF5/R3+z34AwtjpvblotmUAAAAAElFTkSuQmCC",
+  deleted:
+    "iVBORw0KGgoAAAANSUhEUgAAAEAAAABABAMAAABYR2ztAAAAMFBMVEWWmZ+Lj5iKjpeRlp/h4uR/f7F/f/9VqqqJjpcAAACNkpv9/f2TmaJ/f3////+LkJna1ZtPAAAAEHRSTlMWYKDc/wUCA/4A/P//AwGPFFAv9AAAAsRJREFUeNqNVl1IFFEYPfPNlcpYsyzBkm1aZfHnoT8xorDNJRdLMaIiIvFBA6sNfFGQEIKI6IcQWS0JIhCCKMQgMoNsyKICI3vIQNZlHCoQAk2zHxxme9i5y+w6d+p7mZl7zpzz3e9+d+5IvbCi5hFr+l7Vov95MPVWfbWLD0ucEBr6dGFQ0WLwkdn9pqv1ahqBGc07O2MaAIB8v85eDqgWYF1q/PeNYeslM0pP/f0WQ64FAFQMnDA0JCM+5TlZaCbkEgKDt+w4YKr3wgFbDmMP+1WkBlu3ICcVassH0nEYKxs/ckJGQf0wlkR03HfQSvJA0aK2lICpMx25CYX5etUBhzG+OWHBhkbhGM+uBQAGhHPCzgTj5uAKSL1sfn3MmQBfw5hKmK/0CnDohVvA0C5yAIzIe7CM1xMiB2C6I0pzL4QOgJ6vSNMb72hCAv30krJWjMPcO0ejLg6A/k72B2ddCAs9RIqbAily5gY3BUSlzNuam0IuZbvhMCW2JrkyKQiv7iZmcrHUgiuWsMayrRFv/nkbHg/xnSdd4RIjLXYFj5aQUIgXkqXg4E868UmYgmkQ/hHJSguYRDpvr05HgpcG+MRTluT3ISu3RcbH9boZe25eixBn3NtU7KUkPilFZjus2xSLeLLzada9YeJU7V6GbtrjrvCDTPeG0Whflxsh7zAry3EjeLeT9s0lCXqeJedXlYqzkPvusqxtEy4OnzV5/5GRciGhqHiScOlxQISzcDsInmFd6BAdg1xrtgo9ikq/gIBIm8CDNVcDDDBCBY6fYgRXq4le9fQ5SrCSD1YzPzld5ihw45xFWJzsq1yKF5bEBv77SEJZW1PaklF5c9B2bhrVElPsa0aBuohq33EvjzUyxY77L+6G/WA1o8GGr6fiidanguXH8yrUFALMUPGyo5NbpRn4clZFeq63+tNPf9HvwV8LNeZiBlscNAAAAABJRU5ErkJggg==",
+  snapshot:
+    "iVBORw0KGgoAAAANSUhEUgAAAEAAAABABAMAAABYR2ztAAAAMFBMVEU1xfAAAAD7/v4b4/ZXzvKl5fg1xfA1xvFn//89vvoAf38/v79Vqv8AAP8Af/9/f/9+te3WAAAAEHRSTlP+AP8P//+YYAIJAgQDAQICp0+CnQAAAtZJREFUeNqVlk1IVFEUx3/vvnHUSPJmSFKajNRE9vEaokAQjZBqIUS4CKJQgjZRhC6DkKBNgSTtokRo0aZCcBO4sYKwFjKRylQoFpIm1Rszv3LGafHm3XdH3ys7q3PP/b//Pefcc+55hiQruxMFFQfuAReLKtpvXHfNhguIvv95rjurh/d8au1YBdgwv+s1nrR1dTfnAIpK8t6gy4WeQQsA4azvfsnd58H5Gp2hgOPduQDCt2lXAHHFvsNqyZdl4y4gOjbNWmmJdABmIYj7c3EfwEhiW9Jh8CdwKaQs72z23Sdc9lbKEKRu+hPw+0Q/GJKrPiG4gSyB3FFCoByckYJ0VTAgFseQwSdAvlwKici5YIalyIKxdUWPIVRPql9PRaUZ3TjlrRtWbHvm2IhneDcjVuq1/VGAwSaNcdx46LmQV55V9vcoW435YkEtTrmHffuhbFvMojlFsACxQrnZJlOXcI0nsRT4dCTSBNAQiexURlN4/sQxHwP0WaQ9z4VSDah2tF4oVp+JpKvWYmadX7YYcq0Z74hiMkBDE5DE8JxQ1bjEvgR56cm6BBObMnbWmlYMIUhCIwxDBpRrIuf2QnH0CNYCDMeZYICP5AIyAMm/AFIWmP3+gBQUQy9UgwEKJVRXWQzBclWsB2oxVXeFFJeTvj4vqVkGFdRL0qeyhRFnrwpc9GsRDDtaoxZJSugRpJ2CieuRGKXTes3GkhijetW2mAWqaFeOTjFp2zaYrzwCoTVmr6tUe7ZCc/zMgKI45FRB7KnXvbNCaJntqwKIPdZyX/nP5qXk4d8uu+agWRC1BoIfkMXvyO2HgwkuPJcCczQYMGit5xmUZaVBBC2dUgoIXQt6ip/VQwh+PRrzB5yN1DvjwH6C3zgIf/2cXOdAwb7sk6z8iYnkeoaaU9WL3RdXE1y6Nf9fg3V2+uMRfb/taZeV23rz0Q+mylfY6mptXj39g34P/gAqxdvi5O+DhwAAAABJRU5ErkJggg==",
+  test:
+    "iVBORw0KGgoAAAANSUhEUgAAAEAAAABABAMAAABYR2ztAAAAMFBMVEV7W/sAAAD6+f6EZP53afx8W/t7W/v/AP+aWP6vnP0AAP9/P//Lvf5/P7+AYP+qqv+YLyrkAAAAEHRSTlP+AP/+DZhiARH/AQT/BFcD9NbB+gAAAvJJREFUeNqFlk1IFGEYx3/zvqbNquVSmZBhoViRi+OOWh0K+zz1CXaJQGkPHiIUhA7dggg8VEKHLkme7BASEWFQlmVQWNmYfUorHQq2D2EjM6yG6TAzuzO7M/Wcnn3///k/7zzP+39nlShOJPoietEV4OC5p+3NY+6ycJOOvg1NN6Y1kNO7W7vHjrvriqNQMts0rD11FnWzcXCkxUeQMzvuxAz3KWSs5naD/VOqAFwafmWmMjhWqnDr2G/PHiKJzSa+MF7U9mcJau2+JDkx/iPRmynRdmvWyCVYqV3jHx1C4Z+1d8kLq/RVm2GXOPMiSUCMb35r70Et3WIEEcwPE72gRJHKikACcm/aQKp0VgwF4liLkiZKVPKVsNiKIaBBC8PlEpBqJ0NhBKskaSrLG24SHqdmqFqmhePywDd5dP5ROMF6F5MF1c8CkE1L7eE3DgjZH4Crn+bt5JcmjFgAoYf5XgAmTVm8KJUv8BIepgFEvVgfILAum14X5A9KpoEue6KI6nyBeqDIJhAX6WCBDrcTIqA7QKQrQ5+ycgmrgXlXuFzJKjvOKCkHpskzr1rlbPc0kH0sS+jBrqX2AqWeLbvJW1icBs4+AuV1PkGWQfFnkG8Ab/fdEiYwN2I3SfE2V7gSZcARTaaBYx5cE/udbAIgbXm6DMCCzFuYZYBYBVzwtU2U4ZUAIi1eXBFJnwQw67e4QMuReO+bLOIlfgnFP7k9wjPMCfxdBkgLbdInofhPYEwKs90nkSNQaHDC+1byfM7hKbj8f/MujD/4h3kPDxE9mQgnNFdEpfo4EmA+p8LG4lQBPAu9xMwZkKrVGXhDADQnP/7/IhVQeLE6WCA+1g4Cfn6/H9gKWVnfZR/a7rpAifjoGudU/9KDJGSl3u8e+4E6PY8h9dFDGV/8nLqWVyRe3NeVNc5c36j041rdVLvXWYkv26SnitRqrtb6rGdWPtk+qbu4Hmscvmf4vTnb8XjnSqlrIHXteevg8Zacj3vo34O/tLPXLHpdJI4AAAAASUVORK5CYII=",
+  info:
+    "iVBORw0KGgoAAAANSUhEUgAAAEAAAABABAMAAABYR2ztAAAAMFBMVEVrcoAAAAD3+PhmbXtydntrc4FkZpJqcH61ucCeo6xqcH5tdIIAAP////9Vqqo/P39rWUIuAAAAEHRSTlP+AP/9CpIXpv//X2IBAQME2ePPcwAAAmdJREFUeNrVVktrU0EU/u6cpDE3lXawdVVKTVcq0Qmx4CLSBlMXohihIOgiKcVdlWz8BS7dBKSLuMpS8UHcdOXC0m5EpKMigqBEfCDS1vigEmWMi5uaOXncZOu3uffc883Mecw55zoSDaweo3MbtwBcSV3TybWdz84OwdCUW268B7N31+MthLpzfglQGgAZYPlCddhTCO9BK0eWCNAAYAB18viYYjtUDnwAx/3L36wdaHIKylYT5qLehwAAIJZdUNomGDr4yPVepZRybZSv9/Y4e0pKKSkMRL6ORtZbCfXE6ta9m56R5GwZtEPtq2qPoIbK6ITgkAEoDNrU9Y6EQ2fwCY5EZjqHznAHf8ORJD43XSQF0xTMfEULiDg1QxDLbj9vBkPtmQDk25LlvIhGJ6yQuONSRC7aFhSAsCVunyiLH0/BCTVb3j0jVvYTukJdHxP5nB3FPBCyRD3wE2mWp6PR6FWWsTRGeA6LRZ7XVMBhsrkBdi8wjBkfGwEVEDB+BA20ZDqR4HIEGWZUAmAMCiLPFrTkAgiJAltQ+FdKDdS4iGqbmQI98H8Q8v76kKgoPz39ETntRzADPNTtqAn4XxiIF/4X5rSo+x9RFQo+bhBImJKPG8bVolDyK71fYTH90rAy4DZeei8GD6N7beL7Q95AoIpF+0R3XDoyGH/QPIT1KKj0ZhlyZG83RwnzKdlHGwTRRudwq5TWvVtxz2YeALBr9su7J236xLOPtzN9DBRvqKnsQoznjGKvXNOceoRkmQ0tMsGk1628ujCvH/PmZXDnjbYLZ3J51r6cCnOL0T5Hc9/DvevvwV/BZrVMlO/WMgAAAABJRU5ErkJggg==",
+};
+
+/** @type {Map<string, any>} */
+const iconCache = new Map();
+
+/** @param {string} pathname @returns {Response|null} */
+function serveIcon(pathname) {
+  const match = /^\/icon\/([a-z]+)\.png$/.exec(pathname);
+  if (!match) return null;
+  const name = match[1];
+  if (!ICONS_B64[name]) return new Response("not found", { status: 404 });
+  let bytes = iconCache.get(name);
+  if (!bytes) {
+    bytes = b64ToBytes(ICONS_B64[name]);
+    iconCache.set(name, bytes);
+  }
+  return new Response(bytes, {
+    headers: { "content-type": "image/png", "cache-control": "public, max-age=86400" },
+  });
+}
+
+// --------------------------- 8. ACTION BUTTONS --------------------------------
+// Which buttons a card offers depends on the machine state the event reports.
+
+/** @param {string} type @param {any} d @returns {string[]} */
+function actionNamesFor(type, d) {
+  switch (type) {
+    case "sandbox.started":   return ["stop", "pause", "ssh"];
+    case "sandbox.stopped":   return ["start"];
+    // paused by you -> must resume; paused by idle / max-run -> wake
+    case "sandbox.suspended": return d.reason === "user" ? ["resume"] : ["wake"];
+    case "sandbox.error":     return ["start", "stop"];
+    default:                  return [];
+  }
+}
+
+/**
+ * Returns an `actions` block, or null when buttons must not be shown
+ * (no key for this account, click handler not configured, missing ids).
+ * @param {Env} env @param {unknown} orgId @param {unknown} sandboxId
+ * @param {unknown} sandboxName @param {string} account @param {string[]} names
+ */
+function buildActionsBlock(env, orgId, sandboxId, sandboxName, account, names) {
+  if (names.length === 0) return null;
+  if (typeof orgId !== "string" || typeof sandboxId !== "string") return null;
+  if (!ORG_ID.test(orgId) || !MACHINE_ID.test(sandboxId)) return null;
+  if (!env.SLACK_SIGNING_SECRET) return null;
+  if (!parseMap(env.INSTABOX_KEYS)[orgId]) return null;
+
+  const label = String(sandboxName ?? sandboxId);
+  const elements = names.map((name) => {
+    const action = CARD_ACTIONS[name];
+    /** @type {any} */
+    const button = {
+      type: "button",
+      action_id: `ib_${name}`,
+      text: { type: "plain_text", text: action.label },
+      value: JSON.stringify({ o: orgId, m: sandboxId, a: name, n: label }),
+    };
+    if (action.style) button.style = action.style;
+    if (action.confirm) {
+      button.confirm = {
+        title: { type: "plain_text", text: cut(`${action.label} ${label}?`, 100) },
+        text: { type: "mrkdwn", text: cut(`${action.label} sandbox *${esc(label)}* on *${esc(account)}*?\n${action.confirm}`, 300) },
+        confirm: { type: "plain_text", text: action.label },
+        deny: { type: "plain_text", text: "Cancel" },
+      };
+    }
+    return button;
+  });
+  return { type: "actions", block_id: "ib_actions", elements };
+}
+
+// ------------------------ 9. SLACK INTERACTIONS ---------------------------------
+// Alert cards are posted by the InstaBox webhook handler (section 10).
+// Replies to clicks and /menu go through Slack's response_url as container cards:
+//   * status / action results   -> visible in the channel (delete them by hand)
+//   * SSH commands (secrets)    -> visible only to the person who asked
+
+const SSH_ONE_HOUR = 3600;
+const SSH_ONE_DAY = 86400;
+const MAX_CARD_CHILDREN = 9;         // container allows 10 child blocks, one is the footer
+const MAX_SNAPSHOT_LINES = 10;
+const MAX_MENU_ACCOUNTS = 10;        // Slack limit for checkbox options
+const MENU_BLOCK_ID = "ib_menu";
+const PICK_ACTION_ID = "ib_pick";
+
+/** @param {number} seconds */
+const ttlText = (seconds) => (seconds >= 86400 ? `${seconds / 86400} day` : seconds >= 3600 ? `${seconds / 3600} h` : `${Math.round(seconds / 60)} min`);
+
+const TEXT_RULE = "─".repeat(24);
+
+/**
+ * Puts a divider between the items of a card. A container holds at most 10 child blocks,
+ * so with many items the divider becomes a text line at the top of each item instead.
+ * @param {any[]} items @returns {any[]}
+ */
+function separate(items) {
+  if (items.length < 2) return items;
+  if (items.length * 2 - 1 <= MAX_CARD_CHILDREN) return items.flatMap((b, i) => (i === 0 ? [b] : [{ type: "divider" }, b]));
+  return items.map((b, i) => (i > 0 && b.type === "section" && b.text ? { ...b, text: { ...b.text, text: cut(`${TEXT_RULE}\n${b.text.text}`, MAX_TEXT) } } : b));
+}
+
+/** one machine's SSH command: name and command full width, details in two columns
+ * @param {string} label @param {string} name @param {string} command @param {string|undefined} expiresAt @param {string|undefined} state */
+function sshItem(label, name, command, expiresAt, state) {
+  const fields = [];
+  if (expiresAt) fields.push(field("Valid until", whenText(expiresAt)));
+  if (state) fields.push(field("Machine", state === "running" ? "running" : `${esc(state)}: start it first`));
+  return {
+    type: "section",
+    text: { type: "mrkdwn", text: cut(`*${esc(label)}*  ·  \`${safeCode(name)}\`\n\`\`\`${safeCode(command)}\`\`\``, MAX_TEXT) },
+    ...(fields.length ? { fields } : {}),
+  };
+}
+
+/** a result card (same container look as the alert cards)
+ * @param {string} title @param {string} subtitle @param {string} icon @param {any[]} body @param {string} footerText
+ * @param {string} [fallback] notification text @returns {View} */
+function resultView(title, subtitle, icon, body, footerText, fallback) {
+  const items = separate(body);
+  const shown = items.length > MAX_CARD_CHILDREN ? [...items.slice(0, MAX_CARD_CHILDREN - 1), noteBlock(`_…and ${items.length - MAX_CARD_CHILDREN + 1} more_`)] : items;
+  return {
+    title: cut(title, MAX_TITLE),
+    subtitle: cut(subtitle, MAX_TITLE),
+    icon,
+    collapsed: true,
+    body: shown,
+    footer: { type: "context", elements: [{ type: "mrkdwn", text: footerText }] },
+    fallback: fallback ?? `${title}: ${subtitle}`,
+  };
+}
+
+/** @param {string} text */
+const noteBlock = (text) => ({ type: "section", text: { type: "mrkdwn", text: cut(text, MAX_TEXT) } });
+
+/** Slack only accepts replies to response_url on its own host.
+ * @param {unknown} url */
+const isSlackResponseUrl = (url) => typeof url === "string" && url.startsWith("https://hooks.slack.com/");
+
+/** @param {unknown} url @param {Record<string, unknown>} message */
+async function postToResponseUrl(url, message) {
+  if (!isSlackResponseUrl(url)) {
+    console.log("no usable response_url");
+    return { ok: false, status: 0 };
+  }
+  try {
+    const res = await fetch(String(url), { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(message) });
+    return { ok: res.ok, status: res.status };
+  } catch (err) {
+    console.log("response_url failed:", String(err));
+    return { ok: false, status: 0 };
+  }
+}
+
+/** @param {unknown} url @param {"ephemeral"|"in_channel"} visibility @param {string} text @param {any[]} [blocks] */
+const replyToSlack = (url, visibility, text, blocks) =>
+  postToResponseUrl(url, { response_type: visibility, replace_original: false, text, ...(blocks ? { blocks } : {}) });
+
+/** a container card as a reply; classic blocks if Slack refuses the container
+ * @param {unknown} url @param {"ephemeral"|"in_channel"} visibility @param {View} view @param {string} base */
+async function replyCard(url, visibility, view, base) {
+  const head = { response_type: visibility, replace_original: false };
+  const sent = await postToResponseUrl(url, { ...head, ...renderContainer(view, `${base}/icon/${view.icon}.png`) });
+  if (sent.ok || sent.status !== 400) return;
+  console.log("container rejected by response_url, using classic layout");
+  await postToResponseUrl(url, { ...head, ...renderClassic(view) });
+}
+
+/** Who may act, and where. Returns an error text, or null when allowed.
+ * @param {Env} env @param {string} userId @param {string} channelId @returns {string|null} */
+function authorize(env, userId, channelId) {
+  const allowedUsers = parseList(env.SLACK_ALLOWED_USERS);
+  const allowedChannel = String(env.SLACK_ALLOWED_CHANNEL ?? "").trim();
+  if (allowedUsers.length === 0 || !allowedChannel) {
+    return "Actions are not configured: set SLACK_ALLOWED_USERS and SLACK_ALLOWED_CHANNEL.";
+  }
+  if (!allowedUsers.includes(userId)) {
+    console.log("denied: user not allowed", userId);
+    return "You are not on the allowed list for machine actions.";
+  }
+  if (channelId !== allowedChannel) {
+    console.log("denied: channel not allowed", channelId);
+    return "Machine actions only work in the monitoring channel.";
+  }
+  return null;
+}
+
+/**
+ * One InstaBox API call.
+ * @param {Env} env @param {string} key @param {string} method @param {string} path
+ * @param {{ body?: unknown, idem?: string }} [opts]
+ */
+async function instabox(env, key, method, path, opts = {}) {
+  const base = (env.INSTABOX_API_URL ?? DEFAULT_API_URL).replace(/\/$/, "");
+  /** @type {Record<string, string>} */
+  const headers = { "X-API-Key": key };
+  if (opts.idem) headers["Idempotency-Key"] = opts.idem;
+  if (opts.body !== undefined) headers["content-type"] = "application/json";
+  const res = await fetch(`${base}${path}`, {
+    method,
+    headers,
+    body: opts.body === undefined ? undefined : JSON.stringify(opts.body),
+  });
+  /** @type {any} */
+  let data = null;
+  try {
+    data = await res.json();
+  } catch {
+    // empty or non-JSON body
+  }
+  return { ok: res.status >= 200 && res.status < 300, status: res.status, data, retryAfter: res.headers.get("retry-after") };
+}
+
+/** @param {Env} env @param {string} key @param {string} machineId @param {string} action @param {string} idempotencyKey */
+const callInstabox = (env, key, machineId, action, idempotencyKey) =>
+  instabox(env, key, "POST", `/v1/machines/${machineId}/${ACTIONS[action].path}`, { body: {}, idem: idempotencyKey });
+
+/** @param {Env} env @param {string} key @param {string} machineId @param {string} userId @param {number} ttlSeconds */
+const issueSshToken = (env, key, machineId, userId, ttlSeconds) =>
+  instabox(env, key, "POST", `/v1/machines/${machineId}/ssh-tokens`, { body: { name: `slack-${userId}`.slice(0, 100), ttlSeconds } });
+
+/** Plain-words explanation of an InstaBox error.
+ * @param {string} verb @param {string} account @param {number} status @param {any} data @param {string|null} retryAfter */
+function explainFailure(verb, account, status, data, retryAfter) {
+  const code = String(data?.code ?? data?.error?.code ?? "");
+  const wait = Number(data?.retryAfterSeconds ?? data?.error?.retryAfterSeconds ?? retryAfter ?? 0);
+  const waitText = wait > 0 ? ` Try again in about ${wait}s.` : "";
+
+  if (status === 401) return `${verb} on ${account} failed: the API key was rejected (${code || "invalid, expired or revoked"}). Create a new key for this account.`;
+  if (status === 403) return `${verb} on ${account} failed: the key lacks a needed scope (${code || "missing_scope"}).`;
+  if (status === 404) return `${verb} on ${account} failed: not found (deleted, or the key belongs to another account).`;
+  if (code === "machine_cooldown") return `${verb} on ${account} refused: the machine is cooling down after its max-run pause.${waitText}`;
+  if (code === "operation_conflict") return `${verb} on ${account} refused: another action is already running on this machine.`;
+  if (code === "machine_not_running") return `${verb} on ${account} refused: the machine is not running.`;
+  if (code === "quota_exceeded") return `${verb} on ${account} refused: plan quota reached (snapshots or storage).`;
+  if (status === 429) return `${verb} on ${account} was rate-limited by InstaBox.${waitText}`;
+  const message = data?.message ?? data?.error?.message;
+  return `${verb} on ${account} failed (HTTP ${status}${code ? `, ${code}` : ""}).${message ? ` ${String(message).slice(0, 200)}` : ""}`;
+}
+
+/** the SSH command (secret): ONE private card, shown only to the person who asked
+ * @param {string} base @param {{ responseUrl: unknown, ttl: number, labels: string[], body: any[] }} p */
+async function deliverSsh(base, p) {
+  const when = ttlText(p.ttl);
+  const text = `${p.labels.map(esc).join(", ")}: ${when} SSH token`;
+  await replyCard(p.responseUrl, "ephemeral", resultView(`SSH token · ${when}`, p.labels.join(", "), "info", p.body, "only visible to you  ·  expires after " + when, text), base);
+}
+
+// ---- 9a. buttons on alert cards (one machine, action chosen by the event) ----
+
+/**
+ * @param {Env} env @param {any} payload verified Slack interaction payload @param {string} base
+ */
+async function runCardAction(env, payload, base) {
+  const responseUrl = payload.response_url;
+  const userId = String(payload.user?.id ?? "");
+  const channelId = String(payload.channel?.id ?? payload.container?.channel_id ?? "");
+  const click = payload.actions?.[0];
+
+  const denied = authorize(env, userId, channelId);
+  if (denied) return replyToSlack(responseUrl, "ephemeral", denied);
+
+  /** @type {any} */
+  let value;
+  try {
+    value = JSON.parse(String(click?.value ?? ""));
+  } catch {
+    return replyToSlack(responseUrl, "ephemeral", "This button is damaged. Wait for a fresh alert card.");
+  }
+  const action = String(value?.a ?? "");
+  const orgId = String(value?.o ?? "");
+  const machineId = String(value?.m ?? "");
+  const machineName = String(value?.n ?? machineId);
+  if (!CARD_ACTIONS[action] || !ORG_ID.test(orgId) || !MACHINE_ID.test(machineId)) {
+    return replyToSlack(responseUrl, "ephemeral", "This button is damaged. Wait for a fresh alert card.");
+  }
+
+  const account = accountLabel(env, orgId);
+  const verb = CARD_ACTIONS[action].label;
+  const key = parseMap(env.INSTABOX_KEYS)[orgId];
+  if (!key) {
+    return replyToSlack(responseUrl, "ephemeral", `${verb} on ${account} not possible: no API key is stored for this account.`);
+  }
+
+  try {
+    if (action === "ssh") {
+      const res = await issueSshToken(env, key, machineId, userId, SSH_ONE_HOUR);
+      if (!res.ok) return replyToSlack(responseUrl, "ephemeral", explainFailure(verb, account, res.status, res.data, res.retryAfter));
+      const command = String(res.data?.command ?? "");
+      if (!command) return replyToSlack(responseUrl, "ephemeral", `${verb} on ${account} failed: no command in the reply.`);
+      console.log(`ssh token issued: ${machineId} by ${userId}`);
+      return deliverSsh(base, {
+        responseUrl, ttl: SSH_ONE_HOUR, labels: [account],
+        body: [sshItem(account, machineName, command, res.data?.expiresAt, "running")],
+      });
+    }
+
+    const idempotencyKey = `slack-${payload.trigger_id ?? crypto.randomUUID()}-${action}`;
+    const result = await callInstabox(env, key, machineId, action, idempotencyKey);
+    if (result.ok) {
+      console.log(`action ok: ${action} ${machineId} by ${userId}`);
+      const card = resultView(`${verb} requested`, `${account}  ·  ${machineName}`, ICON_FOR_ACTION[action] ?? "info",
+        [noteBlock(`<@${userId}> requested *${verb}* on *${esc(account)}* · \`${safeCode(machineName)}\`. The result will appear as a new card.`)],
+        `requested by <@${userId}>`, `<@${userId}> requested ${verb} on ${account}`);
+      return replyCard(responseUrl, "in_channel", card, base);
+    }
+    console.log(`action failed: ${action} ${machineId} status=${result.status} code=${result.data?.code ?? result.data?.error?.code ?? "-"}`);
+    return replyToSlack(responseUrl, "ephemeral", explainFailure(verb, account, result.status, result.data, result.retryAfter));
+  } catch (err) {
+    console.log("action error:", String(err));
+    return replyToSlack(responseUrl, "ephemeral", `${verb} on ${account} failed: could not reach InstaBox.`);
+  }
+}
+
+// ---- 9b. the /menu control panel (pick accounts, then act) ----
+
+/** accounts that have an API key: CAPS names in ACCOUNT_ORDER
+ * @param {Env} env @returns {{ orgId: string, label: string }[]} */
+function menuAccounts(env) {
+  const keys = parseMap(env.INSTABOX_KEYS);
+  const accounts = Object.entries(keys)
+    .filter(([orgId, key]) => key && ORG_ID.test(orgId))
+    .map(([orgId]) => ({ orgId, label: accountLabel(env, orgId) }));
+  /** @param {string} label */
+  const rank = (label) => { const i = ACCOUNT_ORDER.indexOf(label); return i < 0 ? ACCOUNT_ORDER.length : i; };
+  return accounts.map((a, i) => ({ a, i })).sort((x, y) => rank(x.a.label) - rank(y.a.label) || x.i - y.i).map(({ a }) => a);
+}
+
+/** @param {string} id @param {string} label @param {Record<string, any>} [extra] */
+const panelButton = (id, label, extra = {}) => ({
+  type: "button",
+  action_id: `ib_m_${id}`,
+  text: { type: "plain_text", text: label },
+  ...extra,
+});
+
+const STOP_CONFIRM = {
+  title: { type: "plain_text", text: "Stop the selected machines?" },
+  text: { type: "mrkdwn", text: "Each machine shuts down. Memory and running processes are lost; files stay." },
+  confirm: { type: "plain_text", text: "Stop" },
+  deny: { type: "plain_text", text: "Cancel" },
+};
+
+/** the tick-boxes with the machine names @param {Env} env */
+const accountPicker = (env) => ({
+  type: "actions",
+  block_id: MENU_BLOCK_ID,
+  elements: [
+    {
+      type: "checkboxes",
+      action_id: PICK_ACTION_ID,
+      options: menuAccounts(env).slice(0, MAX_MENU_ACCOUNTS).map((a) => ({ text: { type: "plain_text", text: cut(a.label, 75) }, value: a.orgId })),
+    },
+  ],
+});
+
+const TTL_BLOCK_ID = "ib_ttl";
+const TTL_ACTION_ID = "ib_ttl_pick";
+
+/** small panels, one per slash command: tick machines, press the button
+ * @type {Record<string, { title: string, hint: string, buttons: { id: string, label: string, style?: string, confirm?: object }[], ttl?: boolean }>} */
+const COMMAND_PANELS = {
+  "/ssh":     { title: "SSH token", hint: "Pick how long the token lasts and the machines.", ttl: true, buttons: [{ id: "sshgo", label: "Get SSH command", style: "primary" }] },
+  "/mstatus": { title: "Machine status", hint: "Pick the machines, or check all of them.", buttons: [{ id: "status", label: "Check" }, { id: "all", label: "Check all" }] },
+  "/start":   { title: "Start machines", hint: "Pick the machines to start.", buttons: [{ id: "start", label: "Start", style: "primary" }] },
+  "/stop":    { title: "Stop machines", hint: "Pick the machines to stop.", buttons: [{ id: "stop", label: "Stop", style: "danger", confirm: STOP_CONFIRM }] },
+  "/resume":  { title: "Resume machines", hint: "Pick the paused machines to resume.", buttons: [{ id: "resume", label: "Resume", style: "primary" }] },
+  "/wake":    { title: "Wake machines", hint: "Pick the machines to wake.", buttons: [{ id: "wake", label: "Wake", style: "primary" }] },
+};
+
+/** @param {Env} env @param {string} command @returns {any[]|null} */
+function buildCommandPanel(env, command) {
+  if (command === "/menu") return buildMenuBlocks(env);
+  const panel = COMMAND_PANELS[command];
+  if (!panel) return null;
+  /** @type {any[]} */
+  const blocks = [
+    { type: "header", text: { type: "plain_text", text: panel.title } },
+    { type: "section", text: { type: "mrkdwn", text: panel.hint } },
+  ];
+  if (panel.ttl) {
+    blocks.push({
+      type: "actions",
+      block_id: TTL_BLOCK_ID,
+      elements: [
+        {
+          type: "radio_buttons",
+          action_id: TTL_ACTION_ID,
+          initial_option: { text: { type: "plain_text", text: "1 hour" }, value: "1h" },
+          options: [
+            { text: { type: "plain_text", text: "1 hour" }, value: "1h" },
+            { text: { type: "plain_text", text: "24 hours" }, value: "24h" },
+          ],
+        },
+      ],
+    });
+  }
+  blocks.push(accountPicker(env));
+  blocks.push({
+    type: "actions",
+    block_id: "ib_panel_go",
+    elements: panel.buttons.map((b) => panelButton(b.id, b.label, { ...(b.style ? { style: b.style } : {}), ...(b.confirm ? { confirm: b.confirm } : {}) })),
+  });
+  return blocks;
+}
+
+/** The panel shown by /menu (plain blocks, only Slack-documented types).
+ * @param {Env} env */
+function buildMenuBlocks(env) {
+  return [
+    { type: "header", text: { type: "plain_text", text: "InstaBox control" } },
+    { type: "section", text: { type: "mrkdwn", text: "Tick one or more accounts, then press an action." } },
+    accountPicker(env),
+    {
+      type: "actions",
+      block_id: "ib_menu_power",
+      elements: [
+        panelButton("status", "Status"),
+        panelButton("start", "Start", { style: "primary" }),
+        panelButton("stop", "Stop", { style: "danger", confirm: STOP_CONFIRM }),
+        panelButton("pause", "Pause"),
+        panelButton("resume", "Resume"),
+        panelButton("wake", "Wake"),
+      ],
+    },
+    {
+      type: "actions",
+      block_id: "ib_menu_more",
+      elements: [
+        panelButton("ssh1", "SSH 1h"),
+        panelButton("ssh24", "SSH 24h"),
+        panelButton("snaps", "Snapshots"),
+        panelButton("snap", "Save snapshot"),
+        panelButton("all", "Status of all"),
+      ],
+    },
+  ];
+}
+
+/** ids ticked in the menu @param {any} payload @returns {string[]} */
+function pickedOrgs(payload) {
+  const options = payload?.state?.values?.[MENU_BLOCK_ID]?.[PICK_ACTION_ID]?.selected_options;
+  return Array.isArray(options) ? options.map((o) => String(o?.value ?? "")) : [];
+}
+
+/** @param {number} minutes */
+function durationText(minutes) {
+  const h = Math.floor(minutes / 60);
+  const m = minutes % 60;
+  return h > 0 ? `${h}h ${m}m` : `${m}m`;
+}
+
+/** One account's machine as ONE Slack section.
+ * @param {string} account @param {any} m  machine object from the API */
+function statusBlocks(account, m) {
+  const state = String(m.state ?? "unknown");
+  const desired = m.desiredState && m.desiredState !== m.state ? ` → ${esc(m.desiredState)}` : "";
+  const startedMs = m.runStartedAt ? Date.parse(m.runStartedAt) : NaN;
+  const running = state === "running" && !Number.isNaN(startedMs) ? Math.max(0, Math.floor((Date.now() - startedMs) / 60000)) : null;
+
+  let maxRunLeft = "-";
+  if (typeof m.maxRunMinutes === "number" && m.maxRunMinutes > 0) {
+    maxRunLeft = running === null ? `limit ${durationText(m.maxRunMinutes)}` : durationText(Math.max(0, m.maxRunMinutes - running));
+  } else if (m.maxRunMinutes === -1) {
+    maxRunLeft = "unlimited";
+  }
+  const autoPause = typeof m.autoSuspendAfterSeconds === "number" ? `${Math.round(m.autoSuspendAfterSeconds / 60)} min idle` : "off";
+
+  const fields = [
+    field("State", `*${esc(state)}*${desired}`),
+    field("Running for", running === null ? "-" : durationText(running)),
+    field("Max-run left", maxRunLeft),
+    field("Auto-pause", autoPause),
+  ];
+  const cooldownMs = m.cooldownUntil ? Date.parse(m.cooldownUntil) : NaN;
+  if (!Number.isNaN(cooldownMs) && cooldownMs > Date.now()) fields.push(field("Cooldown until", whenText(m.cooldownUntil)));
+  if (m.lastError) fields.push(field("Last error", `\`${cut(safeCode(asText(m.lastError)), 150)}\``));
+  return [{ type: "section", text: { type: "mrkdwn", text: `*${esc(account)}*  ·  \`${safeCode(m.name ?? m.id)}\`` }, fields }];
+}
+
+/** @param {string} label @returns {string} */
+function snapshotSlug(label) {
+  const slug = label.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+  return (slug || "box").slice(0, 30);
+}
+
+const MENU_VERBS = /** @type {Record<string, string>} */ ({
+  status: "Status",
+  all: "Status",
+  snaps: "Snapshots",
+  snap: "Save snapshot",
+  ssh1: "SSH 1h",
+  ssh24: "SSH 24h",
+});
+
+/** @type {Record<string, number>} */
+const SSH_OPS = { ssh1: SSH_ONE_HOUR, ssh24: SSH_ONE_DAY };
+
+/** icon (status icons already served by this Worker) per action
+ * @type {Record<string, string>} */
+const ICON_FOR_ACTION = { start: "started", resume: "started", wake: "started", stop: "stopped", pause: "suspended", snap: "snapshot", status: "info", all: "info", snaps: "snapshot", ssh: "info" };
+
+/**
+ * Runs one menu action for one account. Never throws.
+ * @param {Env} env @param {{ orgId: string, label: string }} account @param {string} key
+ * @param {string} op @param {string} userId @param {string} triggerId
+ * @returns {Promise<{ blocks: any[], ok: boolean }>}
+ */
+async function menuJob(env, account, key, op, userId, triggerId) {
+  const label = account.label;
+  const verb = MENU_VERBS[op] ?? ACTIONS[op]?.label ?? op;
+  /** @param {string} text */
+  const fail = (text) => ({ blocks: [noteBlock(text)], ok: false });
+  try {
+    if (op === "snaps") {
+      const res = await instabox(env, key, "GET", "/v1/snapshots");
+      if (!res.ok) return fail(explainFailure(verb, label, res.status, res.data, res.retryAfter));
+      /** @type {any[]} */
+      const list = Array.isArray(res.data?.snapshots) ? res.data.snapshots : [];
+      const lines = list.slice(-MAX_SNAPSHOT_LINES).map((s) => `\`${safeCode(s.name)}\` · ${esc(s.status)} · ${whenText(s.createdAt)}`);
+      const head = `*${esc(label)}* · ${list.length} snapshot${list.length === 1 ? "" : "s"}`;
+      return { blocks: [noteBlock(lines.length ? `${head}\n${lines.join("\n")}` : `${head}\nnone yet`)], ok: true };
+    }
+
+    const listed = await instabox(env, key, "GET", "/v1/machines?limit=20");
+    if (!listed.ok) return fail(explainFailure(verb, label, listed.status, listed.data, listed.retryAfter));
+    /** @type {any[]} */
+    const machines = Array.isArray(listed.data?.machines) ? listed.data.machines : [];
+    if (machines.length === 0) return fail(`${verb} on ${label}: this account has no machine.`);
+
+    if (op === "status" || op === "all") {
+      return { blocks: machines.flatMap((m) => statusBlocks(label, m)), ok: true };
+    }
+    if (machines.length > 1) return fail(`${verb} on ${label} skipped: ${machines.length} machines found, expected one.`);
+    const machine = machines[0];
+    if (!MACHINE_ID.test(String(machine.id))) return fail(`${verb} on ${label} skipped: unexpected machine id.`);
+    const name = `\`${safeCode(machine.name ?? machine.id)}\``;
+
+    if (SSH_OPS[op]) {
+      const res = await issueSshToken(env, key, machine.id, userId, SSH_OPS[op]);
+      if (!res.ok) return fail(explainFailure(verb, label, res.status, res.data, res.retryAfter));
+      const command = String(res.data?.command ?? "");
+      if (!command) return fail(`${verb} on ${label} failed: no command in the reply.`);
+      return { blocks: [sshItem(label, String(machine.name ?? machine.id), command, res.data?.expiresAt, String(machine.state))], ok: true };
+    }
+
+    if (op === "snap") {
+      const stamp = new Date().toISOString().slice(0, 16).replace(/[-:T]/g, "").replace(/^(\d{8})(\d{4})$/, "$1-$2");
+      const snapName = `slack-${snapshotSlug(label)}-${stamp}`;
+      const res = await instabox(env, key, "POST", `/v1/machines/${machine.id}/snapshots`, {
+        body: { name: snapName, description: `Saved from Slack by ${userId}` },
+        idem: `slack-${triggerId}-snap-${account.orgId}`,
+      });
+      if (!res.ok) return fail(explainFailure(verb, label, res.status, res.data, res.retryAfter));
+      const note = res.status === 202 ? "saving in the background, status pending" : "saved";
+      return { blocks: [noteBlock(`*${esc(label)}* · snapshot \`${safeCode(snapName)}\` ${note}.`)], ok: true };
+    }
+
+    if (ACTIONS[op]) {
+      const res = await callInstabox(env, key, machine.id, op, `slack-${triggerId}-${op}-${account.orgId}`);
+      if (!res.ok) return fail(explainFailure(verb, label, res.status, res.data, res.retryAfter));
+      return { blocks: [noteBlock(`*${esc(label)}* · ${name} · *${verb}* requested.`)], ok: true };
+    }
+    return fail(`Unknown action ${op}.`);
+  } catch (err) {
+    console.log("menu job error:", op, String(err));
+    return fail(`${verb} on ${label} failed: could not reach InstaBox.`);
+  }
+}
+
+/**
+ * A button on the /menu panel was pressed.
+ * @param {Env} env @param {any} payload @param {string} requestedOp @param {string} base
+ */
+async function runMenuAction(env, payload, requestedOp, base) {
+  const ttlChoice = payload?.state?.values?.[TTL_BLOCK_ID]?.[TTL_ACTION_ID]?.selected_option?.value;
+  const op = requestedOp === "sshgo" ? (ttlChoice === "24h" ? "ssh24" : "ssh1") : requestedOp;
+  const responseUrl = payload.response_url;
+  const userId = String(payload.user?.id ?? "");
+  const channelId = String(payload.channel?.id ?? payload.container?.channel_id ?? "");
+
+  const denied = authorize(env, userId, channelId);
+  if (denied) return replyToSlack(responseUrl, "ephemeral", denied);
+  if (!(op in MENU_VERBS) && !ACTIONS[op]) return replyToSlack(responseUrl, "ephemeral", "Unknown button.");
+
+  const keys = parseMap(env.INSTABOX_KEYS);
+  const accounts = menuAccounts(env);
+  const picked = op === "all" ? accounts.map((a) => a.orgId) : pickedOrgs(payload);
+  const chosen = accounts.filter((a) => picked.includes(a.orgId));
+  if (chosen.length === 0) return replyToSlack(responseUrl, "ephemeral", "Tick at least one account first.");
+
+  const triggerId = String(payload.trigger_id ?? crypto.randomUUID());
+  const results = await Promise.all(chosen.map((a) => menuJob(env, a, keys[a.orgId], op, userId, triggerId)));
+
+  const blocks = results.flatMap((r) => r.blocks);
+  const labels = chosen.map((a) => a.label);
+  const succeeded = chosen.filter((_, i) => results[i].ok).map((a) => a.label);
+  console.log(`menu ${op} by ${userId}: ${succeeded.length}/${chosen.length} ok`);
+
+  // SSH commands are secrets: shown only to the person who asked
+  if (SSH_OPS[op]) {
+    const failedBlocks = results.filter((r) => !r.ok).flatMap((r) => r.blocks);
+    if (failedBlocks.length) await replyToSlack(responseUrl, "ephemeral", "SSH token problems", failedBlocks);
+    if (succeeded.length === 0) return;
+    const secretBlocks = results.filter((r) => r.ok).flatMap((r) => r.blocks);
+    return deliverSsh(base, { responseUrl, ttl: SSH_OPS[op], labels: succeeded, body: secretBlocks });
+  }
+
+  const verb = MENU_VERBS[op] ?? ACTIONS[op].label;
+  const isReadOnly = op === "status" || op === "all" || op === "snaps";
+  const title = isReadOnly || op === "snap" ? verb : `${verb} requested`;
+  if (succeeded.length === 0) {
+    // everything failed: tell only the person who asked
+    return replyCard(responseUrl, "ephemeral", resultView(title, labels.join(", "), "error", blocks, `requested by <@${userId}>`, `${verb}: ${labels.join(", ")}`), base);
+  }
+  const card = resultView(title, labels.join(", "), ICON_FOR_ACTION[op] ?? "info", blocks, `requested by <@${userId}>`, `<@${userId}> ${verb}: ${labels.join(", ")}`);
+  return replyCard(responseUrl, "in_channel", card, base);
+}
+
+/** /menu slash command: reply (within 3 s) with the panel, visible only to the caller.
+ * 
+ * @param {URLSearchParams} form @param {Env} env @returns {Response} */
+function handleSlashCommand(form, env) {
+  /** @param {any} body */
+  const json = (body) => new Response(JSON.stringify(body), { headers: { "content-type": "application/json" } });
+  const denied = authorize(env, form.get("user_id") ?? "", form.get("channel_id") ?? "");
+  if (denied) return json({ response_type: "ephemeral", text: denied });
+  if (menuAccounts(env).length === 0) return json({ response_type: "ephemeral", text: "No account has an API key stored yet (INSTABOX_KEYS)." });
+  const blocks = buildCommandPanel(env, String(form.get("command") ?? ""));
+  if (!blocks) return json({ response_type: "ephemeral", text: "Unknown command." });
+  return json({ response_type: "ephemeral", text: "InstaBox control", blocks });
+}
+
+/**
+ * POST /slack  (Slack Request URL for interactivity and /menu).  Verify, acknowledge fast, work in the background.
+ * @param {Request} req @param {Env} env @param {Ctx} ctx @returns {Promise<Response>}
+ */
+async function handleSlackInteraction(req, env, ctx) {
+  if (!env.SLACK_SIGNING_SECRET) return new Response("slack actions not configured", { status: 500 });
+
+  const raw = await req.text();
+  if (!(await isValidSlackSignature(raw, req.headers, env.SLACK_SIGNING_SECRET))) {
+    return new Response("bad signature", { status: 401 });
+  }
+
+  const form = new URLSearchParams(raw);
+  if (form.has("command")) return handleSlashCommand(form, env);
+
+  /** @type {any} */
+  let payload;
+  try {
+    payload = JSON.parse(form.get("payload") ?? "");
+  } catch {
+    return new Response("bad payload", { status: 400 });
+  }
+
+  const base = (env.PUBLIC_URL ?? new URL(req.url).origin).replace(/\/$/, "");
+  const actionId = String(payload?.actions?.[0]?.action_id ?? "");
+  if (payload?.type === "block_actions") {
+    if (actionId.startsWith("ib_m_")) ctx.waitUntil(runMenuAction(env, payload, actionId.slice(5), base));
+    else if (actionId.startsWith("ib_") && actionId !== PICK_ACTION_ID) ctx.waitUntil(runCardAction(env, payload, base));
+  }
+  return new Response(""); // Slack needs a 200 within 3 seconds
+}
+
+// --------------------------- 10. REQUEST HANDLER ------------------------------
+
+/** @param {string} url @param {any} payload */
+async function postToSlack(url, payload) {
+  const res = await fetch(url, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  return { ok: res.ok, status: res.status, text: res.ok ? "" : await res.text() };
+}
+
+/** InstaBox webhook -> Slack alert card
+ * @param {Request} req @param {Env} env @param {URL} url @returns {Promise<Response>} */
+async function handleInstaboxWebhook(req, env, url) {
+  if (!env.SLACK_URL || !env.WHSEC_LIST) return new Response("worker not configured", { status: 500 });
+
+  // 1) authenticate
+  const body = await req.text();
+  const secrets = parseList(env.WHSEC_LIST);
+  if (!(await isValidSignature(body, req.headers, secrets))) {
+    return new Response("bad signature", { status: 401 });
+  }
+
+  // 2) parse
+  /** @type {any} */
+  let event;
+  try {
+    event = JSON.parse(body);
+  } catch {
+    return new Response("bad json", { status: 400 });
+  }
+
+  // 3) build + send (container card first, classic blocks if Slack refuses it)
+  const view = buildView(event, env);
+  const iconBase = (env.PUBLIC_URL ?? url.origin).replace(/\/$/, "");
+
+  // incoming webhook: container card first, classic blocks if Slack refuses it
+  let result = await postToSlack(env.SLACK_URL, renderContainer(view, `${iconBase}/icon/${view.icon}.png`));
+  if (!result.ok && result.status === 400) {
+    console.log("slack rejected container block, using classic layout:", result.text);
+    result = await postToSlack(env.SLACK_URL, renderClassic(view));
+  }
+
+  if (!result.ok) {
+    console.log("slack error:", result.status, result.text);
+    return new Response("slack error", { status: 502 }); // InstaBox will retry
+  }
+  return new Response("ok");
+}
+
+export default {
+  /** @param {Request} req @param {Env} env @param {Ctx} ctx @returns {Promise<Response>} */
+  async fetch(req, env, ctx) {
+    const url = new URL(req.url);
+
+    if (req.method === "GET") return serveIcon(url.pathname) ?? new Response("ok");
+    if (req.method !== "POST") return new Response("method not allowed", { status: 405 });
+
+    if (url.pathname === "/slack") return handleSlackInteraction(req, env, ctx);
+    return handleInstaboxWebhook(req, env, url);
+  }
+};
+
+
