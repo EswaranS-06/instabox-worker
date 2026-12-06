@@ -52,6 +52,14 @@ const {
   handleSnapStep1Submission,
   handleSnapSaveSubmission,
   handleSnapDeleteSubmission,
+  validateMachineName,
+  formatMachineUsage,
+  listLiveOrgCounts,
+  buildCreateStep1Modal,
+  buildCreateSnapshotModal,
+  buildCreateResultView,
+  handleCreateStep1Submission,
+  handleCreateSnapSubmission,
 } = __test;
 
 /** Generates a random 32-byte base64 key for tests. */
@@ -1625,6 +1633,272 @@ test("Phase 2: /snap modal open, Step 1 Save/Delete routing, 5/5 limit block, Sa
     assert.equal(del403.response_action, "errors");
     assert.match(del403.errors.ib_snap_confirm, /images:delete/);
     assert.equal(actionLogs.at(-1)[6], 0);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("Phase 3: machine name validation, usage formatting, and /create modal Slack limits", () => {
+  assert.equal(validateMachineName("a"), null);
+  assert.equal(validateMachineName("dev-box-1"), null);
+  assert.equal(validateMachineName("a".repeat(63)), null);
+  assert.ok(validateMachineName(""));
+  assert.ok(validateMachineName("DevBox"));
+  assert.ok(validateMachineName("-bad"));
+  assert.ok(validateMachineName("bad_name"));
+  assert.ok(validateMachineName("a".repeat(64)));
+
+  assert.deepEqual(formatMachineUsage({ machines: 0, limits: { maxMachines: 1, unlimited: [] } }), {
+    used: 0, max: 1, unlimited: false, atLimit: false, text: "0/1 used",
+  });
+  assert.deepEqual(formatMachineUsage({ machines: 1, limits: { maxMachines: 1, unlimited: [] } }), {
+    used: 1, max: 1, unlimited: false, atLimit: true, text: "1/1 used",
+  });
+  assert.deepEqual(formatMachineUsage({ machines: 2, limits: { maxMachines: 0, unlimited: ["maxMachines"] } }), {
+    used: 2, max: 0, unlimited: true, atLimit: false, text: "2 used (unlimited)",
+  });
+
+  const emptyModal = buildCreateStep1Modal({ channelId: "C1", freeAccounts: [] });
+  assert.equal(emptyModal.submit, undefined);
+
+  const manyAccounts = Array.from({ length: 120 }, (_, i) => ({ orgId: `org_${i}`, label: `A${i}` }));
+  const m1 = buildCreateStep1Modal({ channelId: "C1", freeAccounts: manyAccounts });
+  assert.equal(m1.blocks[1].element.options.length, 100);
+  assert.match(m1.blocks[0].text.text, /0\/1 used/);
+
+  const manySnaps = Array.from({ length: 120 }, (_, i) => ({ id: `sn_${i}`, name: `snap-${i}`, status: "ready" }));
+  const m2 = buildCreateSnapshotModal({
+    channelId: "C1",
+    orgId: "org_1",
+    account: "E27",
+    name: "dev-1",
+    snapshots: manySnaps,
+    usage: { machines: 0, limits: { maxMachines: 1, unlimited: [] } },
+  });
+  assert.equal(m2.blocks[1].element.options.length, 100);
+  assert.match(m2.blocks[0].text.text, /0\/1 used/);
+
+  const mDone = buildCreateResultView({ account: "E27", machineName: "dev-1", machineId: "m_1", message: "Requested" });
+  for (const v of [emptyModal, m1, m2, mDone]) {
+    assert.ok(v.title.text.length <= 24);
+    if (v.submit) assert.ok(v.submit.text.length <= 24);
+    if (v.close) assert.ok(v.close.text.length <= 24);
+    assert.ok(v.blocks.length <= 100);
+    if (v.private_metadata) assert.ok(v.private_metadata.length <= 3000);
+  }
+});
+
+test("Phase 3: /create account filtering, 1-per-account API guard, POST without size/disk, D1 upsert, snapshot path, timeout & errors", async () => {
+  const signingSecret = "slack_sec";
+  /** @type {Map<string, any>} */
+  const machineRows = new Map([
+    ["m_busy", { machine_id: "m_busy", org_id: "org_busy", name: "busy-box", deleted_at: null }],
+    ["m_old_del", { machine_id: "m_old_del", org_id: "org_free", name: "old-box", deleted_at: "2026-12-05T00:00:00Z" }],
+  ]);
+  /** @type {any[]} */
+  const actionLogs = [];
+
+  const db = {
+    prepare(sql) {
+      const exec = (args = []) => ({
+        all: async () => {
+          if (/GROUP BY org_id/i.test(sql)) {
+            /** @type {Record<string, number>} */
+            const counts = {};
+            for (const r of machineRows.values()) {
+              if (r.deleted_at == null) counts[r.org_id] = (counts[r.org_id] ?? 0) + 1;
+            }
+            return { results: Object.entries(counts).map(([org_id, cnt]) => ({ org_id, cnt })) };
+          }
+          return { results: [] };
+        },
+        run: async () => {
+          if (/INSERT INTO actions_log/i.test(sql)) {
+            actionLogs.push(args);
+          } else if (/INSERT INTO machines/i.test(sql)) {
+            const [machine_id, org_id, name, first_seen, last_seen, updated_by, updated_at, state] = args;
+            machineRows.set(machine_id, { machine_id, org_id, name, first_seen, last_seen, updated_by, updated_at, state, deleted_at: null });
+          }
+          return { success: true };
+        },
+      });
+      return { all: () => exec([]).all(), bind: (...args) => exec(args) };
+    },
+  };
+
+  const env = {
+    SLACK_SIGNING_SECRET: signingSecret,
+    SLACK_BOT_TOKEN: "xoxb-test",
+    SLACK_ALLOWED_USERS: "U1",
+    SLACK_ALLOWED_CHANNEL: "C1",
+    ORG_NAMES: JSON.stringify({ org_busy: "E27", org_free: "S555" }),
+    INSTABOX_KEYS: JSON.stringify({ org_busy: "ibk_busy", org_free: "ibk_free" }),
+    DB: db,
+  };
+  resetAccountsCache();
+
+  const origFetch = globalThis.fetch;
+  try {
+    // 1) /create opens modal with ONLY org_free (org_busy has live machine)
+    /** @type {any} */
+    let opened = null;
+    globalThis.fetch = async (url, init) => {
+      if (String(url) === "https://slack.com/api/views.open") {
+        opened = JSON.parse(String(init?.body ?? "{}"));
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      return new Response("not found", { status: 404 });
+    };
+    const slashBody = new URLSearchParams({ command: "/create", text: "", user_id: "U1", channel_id: "C1", trigger_id: "trig_c" }).toString();
+    const slashRes = await worker.fetch(
+      new Request("https://worker.example/slack", { method: "POST", headers: await signSlack(slashBody, signingSecret), body: slashBody }),
+      env,
+      { waitUntil() {} }
+    );
+    assert.equal(slashRes.status, 200);
+    assert.equal(opened?.view?.callback_id, "ib_create_step1");
+    assert.deepEqual(opened.view.blocks[1].element.options.map((o) => o.value), ["org_free"]);
+
+    // 2) Authorization check + invalid name check
+    const unauth = await (await handleCreateStep1Submission(env, {
+      type: "view_submission",
+      user: { id: "U99" },
+      view: { callback_id: "ib_create_step1", private_metadata: JSON.stringify({ channel_id: "C1" }), state: { values: {} } },
+    })).json();
+    assert.equal(unauth.response_action, "errors");
+
+    const makeStep1 = (name, source = "template", viewId = "V_C1", orgId = "org_free") => ({
+      type: "view_submission",
+      user: { id: "U1" },
+      view: {
+        id: viewId,
+        callback_id: "ib_create_step1",
+        private_metadata: JSON.stringify({ channel_id: "C1" }),
+        state: {
+          values: {
+            ib_create_account: { org_id: { selected_option: { value: orgId } } },
+            ib_create_name: { name: { value: name } },
+            ib_create_source: { source: { selected_option: { value: source } } },
+          },
+        },
+      },
+    });
+
+    const badName = await (await handleCreateStep1Submission(env, makeStep1("Bad_Name"))).json();
+    assert.equal(badName.response_action, "errors");
+    assert.ok(badName.errors.ib_create_name);
+
+    // 3) API authoritative guard refuses when API says machine already exists (even if D1 thought 0)
+    let postAttempted = false;
+    globalThis.fetch = async (url, init) => {
+      if (init?.method === "POST") postAttempted = true;
+      if (String(url).includes("/v1/machines")) {
+        return new Response(JSON.stringify({ machines: [{ id: "m_existing", name: "x" }] }), { status: 200 });
+      }
+      if (String(url).includes("/v1/usage")) {
+        return new Response(JSON.stringify({ machines: 1, limits: { maxMachines: 1, unlimited: [] } }), { status: 200 });
+      }
+      return new Response("not found", { status: 404 });
+    };
+    const alreadyExists = await (await handleCreateStep1Submission(env, makeStep1("new-box", "template", "V_GUARD"))).json();
+    assert.equal(alreadyExists.response_action, "errors");
+    assert.match(alreadyExists.errors.ib_create_account, /already has a machine \(1\/1 used\)/);
+    assert.equal(postAttempted, false);
+    assert.equal(actionLogs.at(-1)[2], "machine.create");
+    assert.equal(actionLogs.at(-1)[6], 0);
+
+    // 4) Template default create success: Idempotency-Key slack-create-<viewId>, NO size/disk fields, upserts machines row
+    /** @type {any} */
+    let createReq = null;
+    globalThis.fetch = async (url, init) => {
+      if (String(url).includes("/v1/machines") && init?.method === "POST") {
+        createReq = { headers: init?.headers, body: JSON.parse(String(init?.body ?? "{}")) };
+        return new Response(JSON.stringify({ id: "op_1", machineId: "m_created1", type: "create", state: "queued" }), { status: 202 });
+      }
+      if (String(url).includes("/v1/machines")) {
+        return new Response(JSON.stringify({ machines: [] }), { status: 200 });
+      }
+      if (String(url).includes("/v1/usage")) {
+        return new Response(JSON.stringify({ machines: 0, limits: { maxMachines: 1, unlimited: [] } }), { status: 200 });
+      }
+      return new Response("not found", { status: 404 });
+    };
+    const created = await (await handleCreateStep1Submission(env, makeStep1("new-box", "template", "V_CREATE_1"))).json();
+    assert.equal(created.response_action, "update");
+    assert.equal(createReq.headers["Idempotency-Key"], "slack-create-V_CREATE_1");
+    assert.deepEqual(createReq.body, { name: "new-box" });
+    assert.equal("vcpus" in createReq.body, false);
+    assert.equal("memMiB" in createReq.body, false);
+    assert.equal("persistentDiskGiB" in createReq.body, false);
+    assert.equal(machineRows.get("m_created1")?.name, "new-box");
+    assert.equal(machineRows.get("m_created1")?.deleted_at, null);
+    assert.equal(actionLogs.at(-1)[6], 1);
+
+    // 5) From snapshot -> Step 2 lists snapshots, then Step 2 submit creates with snapshotId & no size/disk
+    globalThis.fetch = async (url) => {
+      if (String(url).includes("/v1/machines")) return new Response(JSON.stringify({ machines: [] }), { status: 200 });
+      if (String(url).includes("/v1/usage")) return new Response(JSON.stringify({ machines: 0, limits: { maxMachines: 1, unlimited: [] } }), { status: 200 });
+      if (String(url).includes("/v1/snapshots")) {
+        return new Response(JSON.stringify({ snapshots: [{ id: "sn_ready1", name: "base-snap", status: "ready", orgId: "org_free" }] }), { status: 200 });
+      }
+      return new Response("not found", { status: 404 });
+    };
+    const step2Res = await (await handleCreateStep1Submission(env, makeStep1("snap-box", "snapshot", "V_SNAP_FLOW"))).json();
+    assert.equal(step2Res.response_action, "update");
+    assert.equal(step2Res.view.callback_id, "ib_create_snap");
+    assert.match(step2Res.view.blocks[0].text.text, /0\/1 used/);
+    assert.equal(step2Res.view.blocks[1].element.options[0].text.text, "base-snap (ready)");
+
+    /** @type {any} */
+    let snapCreateReq = null;
+    globalThis.fetch = async (url, init) => {
+      if (String(url).includes("/v1/machines") && init?.method === "POST") {
+        snapCreateReq = { headers: init?.headers, body: JSON.parse(String(init?.body ?? "{}")) };
+        return new Response(JSON.stringify({ id: "op_2", machineId: "m_created2", type: "create", state: "queued" }), { status: 202 });
+      }
+      if (String(url).includes("/v1/machines")) return new Response(JSON.stringify({ machines: [] }), { status: 200 });
+      if (String(url).includes("/v1/usage")) return new Response(JSON.stringify({ machines: 0, limits: { maxMachines: 1, unlimited: [] } }), { status: 200 });
+      return new Response("not found", { status: 404 });
+    };
+    const snapCreated = await (await handleCreateSnapSubmission(env, {
+      type: "view_submission",
+      user: { id: "U1" },
+      view: {
+        id: "V_SNAP_FLOW",
+        callback_id: "ib_create_snap",
+        private_metadata: step2Res.view.private_metadata,
+        state: { values: { ib_create_snapshot: { snapshot_id: { selected_option: { value: "sn_ready1" } } } } },
+      },
+    })).json();
+    assert.equal(snapCreated.response_action, "update");
+    assert.equal(snapCreateReq.headers["Idempotency-Key"], "slack-create-V_SNAP_FLOW");
+    assert.deepEqual(snapCreateReq.body, { name: "snap-box", snapshotId: "sn_ready1" });
+    assert.equal(machineRows.get("m_created2")?.name, "snap-box");
+
+    // 6) Timeout on POST -> "requested, watch for the card" + 403 maps machines:write
+    globalThis.fetch = async (url, init) => {
+      if (init?.method === "POST") {
+        const err = new Error("aborted");
+        err.name = "AbortError";
+        throw err;
+      }
+      if (String(url).includes("/v1/machines")) return new Response(JSON.stringify({ machines: [] }), { status: 200 });
+      if (String(url).includes("/v1/usage")) return new Response(JSON.stringify({ machines: 0, limits: { maxMachines: 1, unlimited: [] } }), { status: 200 });
+      return new Response("not found", { status: 404 });
+    };
+    const timedOutRes = await (await handleCreateStep1Submission(env, makeStep1("slow-box", "template", "V_TO"))).json();
+    assert.equal(timedOutRes.response_action, "update");
+    assert.match(timedOutRes.view.blocks[0].text.text, /requested.*watch.*card/i);
+
+    globalThis.fetch = async (url, init) => {
+      if (init?.method === "POST") return new Response(JSON.stringify({ error: { code: "missing_scope" } }), { status: 403 });
+      if (String(url).includes("/v1/machines")) return new Response(JSON.stringify({ machines: [] }), { status: 200 });
+      if (String(url).includes("/v1/usage")) return new Response(JSON.stringify({ machines: 0, limits: { maxMachines: 1, unlimited: [] } }), { status: 200 });
+      return new Response("not found", { status: 404 });
+    };
+    const err403 = await (await handleCreateStep1Submission(env, makeStep1("perm-box", "template", "V_403"))).json();
+    assert.equal(err403.response_action, "errors");
+    assert.match(err403.errors.ib_create_account, /machines:write/);
   } finally {
     globalThis.fetch = origFetch;
   }

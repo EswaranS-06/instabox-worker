@@ -2586,6 +2586,536 @@ async function handleSnapDeleteSubmission(env, payload) {
   }
 }
 
+const CREATE_STEP1_CALLBACK_ID = "ib_create_step1";
+const CREATE_SNAP_CALLBACK_ID = "ib_create_snap";
+const CREATE_BLOCK_ACCOUNT = "ib_create_account";
+const CREATE_BLOCK_NAME = "ib_create_name";
+const CREATE_BLOCK_SOURCE = "ib_create_source";
+const CREATE_BLOCK_SNAPSHOT = "ib_create_snapshot";
+const MACHINE_NAME_RE = /^[a-z0-9][a-z0-9-]{0,62}$/;
+const MAX_MACHINE_NAME_LEN = 63;
+
+/**
+ * Validates a machine name against ^[a-z0-9][a-z0-9-]{0,62}$.
+ * @param {unknown} raw @returns {string | null}
+ */
+function validateMachineName(raw) {
+  const name = String(raw ?? "").trim();
+  if (!name) return "Machine name is required.";
+  if (!MACHINE_NAME_RE.test(name)) {
+    return "Use 1-63 lowercase letters, digits, or '-', starting with a letter or digit.";
+  }
+  return null;
+}
+
+/**
+ * Formats machine quota usage from GET /v1/usage.
+ * @param {any} usage
+ * @returns {{ used: number | null, max: number, unlimited: boolean, atLimit: boolean, text: string }}
+ */
+function formatMachineUsage(usage) {
+  if (!usage || typeof usage !== "object" || typeof usage.machines !== "number") {
+    return { used: null, max: 1, unlimited: false, atLimit: false, text: "0/1 used" };
+  }
+  const used = Number(usage.machines);
+  const unlimitedList = Array.isArray(usage.limits?.unlimited) ? usage.limits.unlimited : [];
+  const unlimited = unlimitedList.includes("maxMachines");
+  const rawMax = usage.limits?.maxMachines;
+  const max = typeof rawMax === "number" ? rawMax : 1;
+  if (unlimited) {
+    return { used, max: 0, unlimited: true, atLimit: false, text: `${used} used (unlimited)` };
+  }
+  return { used, max, unlimited: false, atLimit: used >= max, text: `${used}/${max} used` };
+}
+
+/**
+ * Evaluates authoritative API machine list and usage quota for create.
+ * @param {any} machinesRes @param {any} usageRes @param {string} account
+ */
+function checkMachineCreateQuota(machinesRes, usageRes, account) {
+  if (machinesRes.timedOut || usageRes.timedOut) {
+    return { ok: false, timedOut: true, error: "InstaBox timed out checking machine quota. Try again." };
+  }
+  if (!machinesRes.ok) {
+    const scope = machinesRes.status === 403 ? "machines:read" : null;
+    return {
+      ok: false,
+      timedOut: false,
+      error: explainFailure("Check machines", account, machinesRes.status, machinesRes.data, machinesRes.retryAfter, scope),
+    };
+  }
+  if (usageRes.status === 401 || usageRes.status === 403) {
+    const scope = usageRes.status === 403 ? "machines:read" : null;
+    return {
+      ok: false,
+      timedOut: false,
+      error: explainFailure("Read usage", account, usageRes.status, usageRes.data, usageRes.retryAfter, scope),
+    };
+  }
+  const machines = Array.isArray(machinesRes.data?.machines) ? machinesRes.data.machines : [];
+  const usage = usageRes.ok ? usageRes.data : null;
+  const usageInfo = formatMachineUsage(usage);
+  if (machines.length > 0 || usageInfo.atLimit) {
+    const countText = usage ? usageInfo.text : `${machines.length}/1 used`;
+    return {
+      ok: false,
+      timedOut: false,
+      alreadyHasMachine: true,
+      usageText: countText,
+      error: `${account} already has a machine (${countText}). Delete it first with /delete.`,
+    };
+  }
+  return { ok: true, timedOut: false, usage, usageInfo };
+}
+
+/**
+ * Returns live (non-deleted) machine counts per org_id from D1.
+ * @param {Env} env @returns {Promise<Record<string, number>>}
+ */
+async function listLiveOrgCounts(env) {
+  if (!env.DB) return {};
+  try {
+    const { results } = await env.DB.prepare(
+      "SELECT org_id, COUNT(*) AS cnt FROM machines WHERE deleted_at IS NULL GROUP BY org_id"
+    ).all();
+    /** @type {Record<string, number>} */
+    const counts = {};
+    for (const row of results ?? []) {
+      const orgId = String(row?.org_id ?? "").trim();
+      if (orgId) counts[orgId] = Number(row?.cnt ?? 0);
+    }
+    return counts;
+  } catch (err) {
+    console.error("listLiveOrgCounts failed:", String(err));
+    return {};
+  }
+}
+
+/**
+ * Pure builder for /create Modal 1.
+ * @param {{ channelId: string, freeAccounts: { orgId: string, label: string }[] }} opts
+ */
+function buildCreateStep1Modal({ channelId, freeAccounts }) {
+  const private_metadata = cut(JSON.stringify({ channel_id: String(channelId ?? "") }), MAX_PRIVATE_METADATA);
+  const options = (freeAccounts ?? []).slice(0, MAX_MODAL_OPTIONS).map((a) => ({
+    text: { type: "plain_text", text: cut(a.label, MAX_OPTION_TEXT) },
+    value: a.orgId,
+  }));
+
+  if (options.length === 0) {
+    return {
+      type: "modal",
+      callback_id: CREATE_STEP1_CALLBACK_ID,
+      title: { type: "plain_text", text: "Create machine" },
+      close: { type: "plain_text", text: "Close" },
+      private_metadata,
+      blocks: [
+        {
+          type: "section",
+          text: {
+            type: "mrkdwn",
+            text: "No free accounts available (all accounts have 1/1 live machine in D1). Run `/machines refresh` or `/delete` a machine first.",
+          },
+        },
+      ],
+    };
+  }
+
+  const tplOpt = { text: { type: "plain_text", text: "Template default" }, value: "template" };
+  const snapOpt = { text: { type: "plain_text", text: "From snapshot" }, value: "snapshot" };
+
+  return {
+    type: "modal",
+    callback_id: CREATE_STEP1_CALLBACK_ID,
+    title: { type: "plain_text", text: "Create machine" },
+    submit: { type: "plain_text", text: "Create" },
+    close: { type: "plain_text", text: "Cancel" },
+    private_metadata,
+    blocks: [
+      {
+        type: "section",
+        text: {
+          type: "mrkdwn",
+          text: "*Machines:* 0/1 used (tracked; API quota re-checked on submit)",
+        },
+      },
+      {
+        type: "input",
+        block_id: CREATE_BLOCK_ACCOUNT,
+        label: { type: "plain_text", text: "Account" },
+        element: {
+          type: "static_select",
+          action_id: "org_id",
+          placeholder: { type: "plain_text", text: "Select an account" },
+          options,
+        },
+      },
+      {
+        type: "input",
+        block_id: CREATE_BLOCK_NAME,
+        label: { type: "plain_text", text: "Machine name" },
+        hint: { type: "plain_text", text: "1-63 lowercase letters, digits, or '-', start with letter/digit." },
+        element: {
+          type: "plain_text_input",
+          action_id: "name",
+          placeholder: { type: "plain_text", text: "e.g. dev-box" },
+          max_length: MAX_MACHINE_NAME_LEN,
+        },
+      },
+      {
+        type: "input",
+        block_id: CREATE_BLOCK_SOURCE,
+        label: { type: "plain_text", text: "Source" },
+        element: {
+          type: "radio_buttons",
+          action_id: "source",
+          initial_option: tplOpt,
+          options: [tplOpt, snapOpt],
+        },
+      },
+    ],
+  };
+}
+
+/**
+ * Pure builder for /create Step 2 (select snapshot).
+ * @param {{ channelId: string, orgId: string, account: string, name: string, snapshots: any[], usage?: any }} opts
+ */
+function buildCreateSnapshotModal({ channelId, orgId, account, name, snapshots, usage = null }) {
+  const usageInfo = formatMachineUsage(usage);
+  const private_metadata = cut(
+    JSON.stringify({ channel_id: String(channelId ?? ""), org_id: orgId, name }),
+    MAX_PRIVATE_METADATA
+  );
+  const options = (snapshots ?? [])
+    .filter((s) => s?.id)
+    .slice(0, MAX_MODAL_OPTIONS)
+    .map((s) => ({
+      text: { type: "plain_text", text: cut(`${String(s.name ?? s.id)} (${String(s.status ?? "unknown")})`, MAX_OPTION_TEXT) },
+      value: String(s.id),
+    }));
+
+  const headerText = cut(
+    `*Account:* ${esc(account)} · \`${safeCode(name)}\`\n*Machines:* ${esc(usageInfo.text)}`,
+    MAX_TEXT
+  );
+
+  if (options.length === 0) {
+    return {
+      type: "modal",
+      callback_id: CREATE_SNAP_CALLBACK_ID,
+      title: { type: "plain_text", text: "Create from snapshot" },
+      close: { type: "plain_text", text: "Close" },
+      private_metadata,
+      blocks: [
+        { type: "section", text: { type: "mrkdwn", text: headerText } },
+        { type: "section", text: { type: "mrkdwn", text: "No snapshots found for this account." } },
+      ],
+    };
+  }
+
+  return {
+    type: "modal",
+    callback_id: CREATE_SNAP_CALLBACK_ID,
+    title: { type: "plain_text", text: "Create from snapshot" },
+    submit: { type: "plain_text", text: "Create" },
+    close: { type: "plain_text", text: "Cancel" },
+    private_metadata,
+    blocks: [
+      { type: "section", text: { type: "mrkdwn", text: headerText } },
+      {
+        type: "input",
+        block_id: CREATE_BLOCK_SNAPSHOT,
+        label: { type: "plain_text", text: "Snapshot" },
+        element: {
+          type: "static_select",
+          action_id: "snapshot_id",
+          placeholder: { type: "plain_text", text: "Select a snapshot" },
+          options,
+        },
+      },
+    ],
+  };
+}
+
+/**
+ * Pure builder for /create confirmation view.
+ * @param {{ account: string, machineName: string, machineId?: string, message: string }} opts
+ */
+function buildCreateResultView({ account, machineName, machineId = "", message }) {
+  const idPart = machineId ? ` (\`${safeCode(machineId)}\`)` : "";
+  return {
+    type: "modal",
+    callback_id: "ib_create_done",
+    title: { type: "plain_text", text: "Create machine" },
+    close: { type: "plain_text", text: "Close" },
+    blocks: [
+      {
+        type: "section",
+        text: {
+          type: "mrkdwn",
+          text: cut(`*${esc(account)}* · \`${safeCode(machineName)}\`${idPart}\n${esc(message)}`, MAX_TEXT),
+        },
+      },
+    ],
+  };
+}
+
+/**
+ * Upserts a newly created machine row in D1 when an id is returned.
+ * @param {Env} env
+ * @param {{ machineId: string, orgId: string, name: string, userId: string }} info
+ */
+async function upsertCreatedMachine(env, { machineId, orgId, name, userId }) {
+  if (!env.DB || !machineId) return;
+  const now = new Date().toISOString();
+  try {
+    await env.DB.prepare(
+      `INSERT INTO machines (machine_id, org_id, name, first_seen, last_seen, updated_by, updated_at, state, deleted_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)
+       ON CONFLICT(machine_id) DO UPDATE SET
+         org_id = excluded.org_id,
+         name = COALESCE(excluded.name, machines.name),
+         state = COALESCE(excluded.state, machines.state),
+         deleted_at = NULL,
+         last_seen = excluded.last_seen,
+         updated_by = excluded.updated_by,
+         updated_at = excluded.updated_at`
+    ).bind(machineId, orgId, name, now, now, userId, now, "creating").run();
+  } catch (err) {
+    console.error("upsertCreatedMachine failed:", String(err));
+  }
+}
+
+/**
+ * Shared create execution: re-checks API machine list & usage quota in parallel,
+ * calls POST /v1/machines without size/disk, upserts returned machine_id, and logs.
+ * @param {Env} env
+ * @param {{ userId: string, viewId: string, orgId: string, account: string, key: string, name: string, snapshotId?: string | null, errorBlockId: string }} opts
+ * @returns {Promise<Response>}
+ */
+async function executeCreateMachine(env, { userId, viewId, orgId, account, key, name, snapshotId = null, errorBlockId }) {
+  /** @param {any} body */
+  const json = (body) => new Response(JSON.stringify(body), { headers: { "content-type": "application/json" } });
+  const deadline = Date.now() + API_MODAL_TIMEOUT_MS;
+  const remaining = () => Math.max(400, deadline - Date.now());
+  const target = snapshotId ? `${name} (${snapshotId})` : name;
+
+  try {
+    const [machinesRes, usageRes] = await Promise.all([
+      instabox(env, key, "GET", "/v1/machines?limit=20", { timeoutMs: remaining() }),
+      instabox(env, key, "GET", "/v1/usage", { timeoutMs: remaining() }),
+    ]);
+
+    const quota = checkMachineCreateQuota(machinesRes, usageRes, account);
+    if (!quota.ok) {
+      await logAction(env, {
+        userId,
+        action: "machine.create",
+        orgId,
+        target,
+        ok: false,
+        detail: quota.alreadyHasMachine ? `limit_reached ${quota.usageText}` : (quota.timedOut ? "quota_timeout" : "quota_check_failed"),
+      });
+      return json({ response_action: "errors", errors: { [errorBlockId]: quota.error } });
+    }
+
+    /** @type {Record<string, unknown>} */
+    const body = { name };
+    if (snapshotId) body.snapshotId = snapshotId;
+
+    const createRes = await instabox(env, key, "POST", "/v1/machines", {
+      body,
+      idem: `slack-create-${viewId}`,
+      timeoutMs: remaining(),
+    });
+
+    if (createRes.timedOut) {
+      await logAction(env, { userId, action: "machine.create", orgId, target, ok: true, detail: "requested_timeout" });
+      return json({
+        response_action: "update",
+        view: buildCreateResultView({
+          account,
+          machineName: name,
+          message: "Create requested (API timed out), watch the channel for the card.",
+        }),
+      });
+    }
+
+    if (!createRes.ok) {
+      const code = String(createRes.data?.code ?? createRes.data?.error?.code ?? "");
+      await logAction(env, { userId, action: "machine.create", orgId, target, ok: false, detail: `${createRes.status} ${code}`.trim() });
+      const scope = createRes.status === 403 ? "machines:write" : null;
+      return json({
+        response_action: "errors",
+        errors: { [errorBlockId]: explainFailure("Create machine", account, createRes.status, createRes.data, createRes.retryAfter, scope) },
+      });
+    }
+
+    const machineId = String(createRes.data?.machineId ?? createRes.data?.machine?.id ?? "");
+    if (MACHINE_ID.test(machineId)) {
+      await upsertCreatedMachine(env, { machineId, orgId, name, userId });
+    }
+    await logAction(env, {
+      userId,
+      action: "machine.create",
+      orgId,
+      machineId: MACHINE_ID.test(machineId) ? machineId : null,
+      target,
+      ok: true,
+      detail: `${createRes.status} ${String(createRes.data?.state ?? "accepted")}`,
+    });
+
+    return json({
+      response_action: "update",
+      view: buildCreateResultView({
+        account,
+        machineName: name,
+        machineId: MACHINE_ID.test(machineId) ? machineId : "",
+        message: "Machine create requested. Watch the channel for the sandbox.created / sandbox.started card.",
+      }),
+    });
+  } catch (err) {
+    console.error("create machine error:", String(err));
+    await logAction(env, { userId, action: "machine.create", orgId, target, ok: false, detail: "network_error" });
+    return json({ response_action: "errors", errors: { [errorBlockId]: `Create machine on ${account} failed: could not reach InstaBox.` } });
+  }
+}
+
+/**
+ * Handles /create Modal 1 submission.
+ * @param {Env} env @param {any} payload @returns {Promise<Response>}
+ */
+async function handleCreateStep1Submission(env, payload) {
+  /** @param {any} body */
+  const json = (body) => new Response(JSON.stringify(body), { headers: { "content-type": "application/json" } });
+  const meta = parseViewMeta(payload);
+  const userId = String(payload?.user?.id ?? "");
+  const channelId = String(meta?.channel_id ?? "");
+  const denied = authorize(env, userId, channelId);
+  if (denied) return json({ response_action: "errors", errors: { [CREATE_BLOCK_ACCOUNT]: denied } });
+
+  const values = payload?.view?.state?.values ?? {};
+  const orgId = String(values?.[CREATE_BLOCK_ACCOUNT]?.org_id?.selected_option?.value ?? "").trim();
+  const name = stripControlSingle(values?.[CREATE_BLOCK_NAME]?.name?.value ?? "");
+  const source = String(values?.[CREATE_BLOCK_SOURCE]?.source?.selected_option?.value ?? "").trim();
+
+  const accounts = await loadAccounts(env);
+  const key = accounts.keys?.[orgId];
+  const account = accountLabel(accounts.orgNames, orgId);
+  if (!ORG_ID.test(orgId) || !key) {
+    return json({ response_action: "errors", errors: { [CREATE_BLOCK_ACCOUNT]: "Unknown account or missing API key." } });
+  }
+
+  const nameErr = validateMachineName(name);
+  if (nameErr) return json({ response_action: "errors", errors: { [CREATE_BLOCK_NAME]: nameErr } });
+
+  if (source !== "template" && source !== "snapshot") {
+    return json({ response_action: "errors", errors: { [CREATE_BLOCK_SOURCE]: "Choose Template default or From snapshot." } });
+  }
+
+  const viewId = String(payload?.view?.id || crypto.randomUUID());
+
+  if (source === "template") {
+    return executeCreateMachine(env, {
+      userId,
+      viewId,
+      orgId,
+      account,
+      key,
+      name,
+      snapshotId: null,
+      errorBlockId: CREATE_BLOCK_ACCOUNT,
+    });
+  }
+
+  // source === "snapshot" -> parallel check machines, usage, and snapshots within 3s
+  try {
+    const [machinesRes, usageRes, snapsRes] = await Promise.all([
+      instabox(env, key, "GET", "/v1/machines?limit=20", { timeoutMs: API_MODAL_TIMEOUT_MS }),
+      instabox(env, key, "GET", "/v1/usage", { timeoutMs: API_MODAL_TIMEOUT_MS }),
+      instabox(env, key, "GET", "/v1/snapshots", { timeoutMs: API_MODAL_TIMEOUT_MS }),
+    ]);
+
+    const quota = checkMachineCreateQuota(machinesRes, usageRes, account);
+    if (!quota.ok) {
+      return json({ response_action: "errors", errors: { [CREATE_BLOCK_ACCOUNT]: quota.error } });
+    }
+    if (snapsRes.timedOut) {
+      return json({ response_action: "errors", errors: { [CREATE_BLOCK_SOURCE]: "InstaBox timed out listing snapshots. Try again." } });
+    }
+    if (!snapsRes.ok) {
+      const scope = snapsRes.status === 403 ? "images:read" : null;
+      return json({
+        response_action: "errors",
+        errors: { [CREATE_BLOCK_SOURCE]: explainFailure("List snapshots", account, snapsRes.status, snapsRes.data, snapsRes.retryAfter, scope) },
+      });
+    }
+
+    const allSnaps = Array.isArray(snapsRes.data?.snapshots) ? snapsRes.data.snapshots : [];
+    const snapshots = allSnaps.filter((s) => !s?.orgId || s.orgId === orgId);
+    if (snapshots.length === 0) {
+      return json({ response_action: "errors", errors: { [CREATE_BLOCK_SOURCE]: `No snapshots found on ${account}. Choose Template default or create one with /snap.` } });
+    }
+
+    return json({
+      response_action: "update",
+      view: buildCreateSnapshotModal({
+        channelId,
+        orgId,
+        account,
+        name,
+        snapshots,
+        usage: quota.usage,
+      }),
+    });
+  } catch (err) {
+    console.error("create step 1 snapshot lookup error:", String(err));
+    return json({ response_action: "errors", errors: { [CREATE_BLOCK_SOURCE]: "Could not reach InstaBox." } });
+  }
+}
+
+/**
+ * Handles /create Step 2 (From snapshot) submission.
+ * @param {Env} env @param {any} payload @returns {Promise<Response>}
+ */
+async function handleCreateSnapSubmission(env, payload) {
+  /** @param {any} body */
+  const json = (body) => new Response(JSON.stringify(body), { headers: { "content-type": "application/json" } });
+  const meta = parseViewMeta(payload);
+  const userId = String(payload?.user?.id ?? "");
+  const channelId = String(meta?.channel_id ?? "");
+  const denied = authorize(env, userId, channelId);
+  if (denied) return json({ response_action: "errors", errors: { [CREATE_BLOCK_SNAPSHOT]: denied } });
+
+  const orgId = String(meta?.org_id ?? "");
+  const name = String(meta?.name ?? "");
+  const values = payload?.view?.state?.values ?? {};
+  const snapshotId = String(values?.[CREATE_BLOCK_SNAPSHOT]?.snapshot_id?.selected_option?.value ?? "").trim();
+
+  const accounts = await loadAccounts(env);
+  const key = accounts.keys?.[orgId];
+  const account = accountLabel(accounts.orgNames, orgId);
+  if (!ORG_ID.test(orgId) || !key || validateMachineName(name)) {
+    return json({ response_action: "errors", errors: { [CREATE_BLOCK_SNAPSHOT]: "Invalid account or machine name context." } });
+  }
+  if (!snapshotId) {
+    return json({ response_action: "errors", errors: { [CREATE_BLOCK_SNAPSHOT]: "Select a snapshot." } });
+  }
+
+  const viewId = String(payload?.view?.id || crypto.randomUUID());
+  return executeCreateMachine(env, {
+    userId,
+    viewId,
+    orgId,
+    account,
+    key,
+    name,
+    snapshotId,
+    errorBlockId: CREATE_BLOCK_SNAPSHOT,
+  });
+}
+
 /**
  * Parses `/note <account label> <text>` (with optional `project=... | purpose` split at first ` | `).
  * Strips control chars and limits purpose to 300 chars.
@@ -2910,6 +3440,20 @@ async function handleSlashCommand(form, env, ctx) {
     }
     return json(await handleNoteCommand(form, env, accountsData));
   }
+  if (command === "/create") {
+    const accounts = menuAccounts(accountsData);
+    if (accounts.length === 0) {
+      return json({ response_type: "ephemeral", text: "No account has an API key stored yet. Add one with scripts/add-account.mjs." });
+    }
+    const counts = await listLiveOrgCounts(env);
+    const freeAccounts = accounts.filter((a) => (counts[a.orgId] ?? 0) === 0);
+    const view = buildCreateStep1Modal({ channelId, freeAccounts });
+    const opened = await openSlackModal(env, form.get("trigger_id"), view);
+    if (!opened.ok) {
+      return json({ response_type: "ephemeral", text: `Could not open create modal (${opened.error}).` });
+    }
+    return new Response("");
+  }
   if (command === "/snap") {
     const accounts = menuAccounts(accountsData);
     if (accounts.length === 0) {
@@ -2967,6 +3511,8 @@ async function handleSlackInteraction(req, env, ctx) {
     if (cb === SNAP_STEP1_CALLBACK_ID) return await handleSnapStep1Submission(env, payload);
     if (cb === SNAP_SAVE_CALLBACK_ID) return await handleSnapSaveSubmission(env, payload);
     if (cb === SNAP_DELETE_CALLBACK_ID) return await handleSnapDeleteSubmission(env, payload);
+    if (cb === CREATE_STEP1_CALLBACK_ID) return await handleCreateStep1Submission(env, payload);
+    if (cb === CREATE_SNAP_CALLBACK_ID) return await handleCreateSnapSubmission(env, payload);
   }
 
   const base = (env.PUBLIC_URL ?? new URL(req.url).origin).replace(/\/$/, "");
@@ -3160,6 +3706,14 @@ export const __test = {
   handleSnapStep1Submission,
   handleSnapSaveSubmission,
   handleSnapDeleteSubmission,
+  validateMachineName,
+  formatMachineUsage,
+  listLiveOrgCounts,
+  buildCreateStep1Modal,
+  buildCreateSnapshotModal,
+  buildCreateResultView,
+  handleCreateStep1Submission,
+  handleCreateSnapSubmission,
 };
 
 
