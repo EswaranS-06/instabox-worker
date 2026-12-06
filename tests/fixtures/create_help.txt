@@ -1,0 +1,128 @@
+Usage: instabox create [--name N] [flags]
+
+Start a new sandbox from a template (default: agent-browser; the free plan: it, android, omarchy or ci) or one of
+your snapshots, at the default size (4 vCPU, 8 GB) or another of your plan's; from a snapshot
+with sizeLocked (snapshot ls --json), at the size of the sandbox it was saved from, the only size
+--vcpus/--mem-mib may name (a GPU snapshot: another count with --gpu). It pauses after
+30 minutes idle unless --auto-suspend says otherwise.
+
+--gpu TYPE[:COUNT] --queue: with no GPU of the type free, the sandbox is created stopped and waits
+in line for one (--queue-timeout 1m-24h, default 1h; holding no GPU meanwhile). create prints its
+place in line until it runs; Ctrl-C stops watching and leaves it queued (instabox wait NAME watches
+again, instabox gpu queue cancel ID stops waiting). If no GPU frees up in time it is deleted.
+A macOS create with --queue (and --accept-24h-minimum) waits for a Mac when none is
+free (--queue-timeout 1m-168h, default 168h): create returns once it is queued, you are emailed
+when a Mac is reserved, and instabox start NAME within the offer takes it and starts the lease.
+--auto-lease starts it for you as soon as a Mac is reserved. instabox rm NAME stops waiting.
+
+--json prints the sandbox once it runs. Its readyAt is when it became ready (SSH, exec and
+files work); readyAt minus createdAt is the create time. With --no-wait, --json prints the
+operation instead, which has no readyAt: instabox get --json shows it once the sandbox is ready.
+
+--setup-file PATH (- for stdin, at most 64 KB) copies a script to
+/tmp/instabox-setup.sh once the sandbox runs and runs it in HOME as the sandbox's
+user, by its #! line or else with bash (CRLF line endings become LF), printing its
+output (--json: a setup object with exitCode, stdout and stderr).
+A script that fails or outlives --setup-timeout (default and at most 10m) makes
+create exit with its code and keeps the sandbox to debug. A file that is missing,
+empty or larger than 64 KB is refused before anything is created. create waits
+for the script (--wait-setup) and keeps its state in the sandbox's metadata for
+instabox get --json: setupStatus (pending, running, succeeded or failed),
+setupExitCode and setupLog (the last 512 characters of its output).
+
+--devcontainer [PATH|DIR] applies a devcontainer.json (default: .devcontainer/devcontainer.json
+or .devcontainer.json in the current directory; JSONC) once the sandbox runs: it pushes the
+workspace (the directory holding .devcontainer) into workspaceFolder (default
+/workspaces/<dir>), writes containerEnv and remoteEnv to /etc/profile.d/instabox-devcontainer.sh,
+installs features through their install.sh (ones the template already has at the default
+version are skipped), then runs onCreateCommand, updateContentCommand, postCreateCommand and
+postStartCommand (string, array or object forms) in the workspace, each up to --setup-timeout,
+and prints what was applied and skipped (--json: a devcontainer object). image, build and
+dockerComposeFile are not booted: a sandbox boots a VM template, so the summary says what it
+covers. forwardPorts and appPort print instabox port-forward and port publish commands.
+--name defaults to the config's name. A failed step exits with its code and keeps the sandbox;
+setupStatus, setupExitCode, setupLog and setupStep record it; --setup-file runs after it.
+
+--env KEY=VALUE (repeatable) and --env-file FILE (.env lines; - for stdin) set environment
+variables for the whole sandbox: every login shell exports them (exec, ssh, the terminal and
+what they start), from the first command on and again after each start and resume. They are
+fixed at create; exec --env sets one for one command and wins. instabox get --json lists the
+names (envNames), never the values. They are not Secrets: anything in the sandbox can read
+them, so keep API keys in instabox secrets.
+
+--ready-timeout D (1s-1h) bounds the create, not the sandbox's life: if it is not running D
+after create sends the request, create tries to delete it and exits 6 (create_timeout) within
+seconds; Ctrl-C while it waits does the same (exit 130). The server deletes a sandbox only once
+its create has ended, so a create still running after a short wait is left as it is: the --json
+error has machineId, deleted (false) and createRunning (true), and the hint gives the rm command
+for once it ends. A delete the server took but create did not see finish within 20s is
+deletePending (true), with deleteOperationId: check with instabox get. Always check deleted, and
+add --delete-after as a backstop. A sandbox ready in time runs as usual; the
+setup script and devcontainer are not counted. Tag what you create with --meta and find it
+with ls --meta.
+
+macOS (--template macos where instabox templates lists it, Pro plan and up): a macOS sandbox leases
+a whole Mac to the workspace for at least 24 hours: one sandbox of the Mac's full size or two of
+half (instabox templates lists the sizes and the price per Mac-hour, vCPUs and memory included).
+A half-size create that opens a Mac makes both halves, NAME and NAME-2; one into a Mac the
+workspace leases with a half free makes one. With no Mac free it fails at once (503 no_capacity).
+The 24 hours are billed whatever the sandbox does, then billing is per
+second until the lease ends. A stop or rm inside the 24 hours is scheduled for their end (--now does it
+at once, still billed; --cancel cancels it). --accept-24h-minimum accepts the lease; without it a
+terminal asks, and anything else is refused (400 minimum_lease_required, with the price). The free
+plan gets 403 template_not_allowed.
+
+Flags:
+  --accept-24h-minimum        a macOS sandbox: lease a whole Mac to the org for at least 24 hours, billed whatever the sandbox does (instabox templates shows the price); without it the create is refused, or asked on a terminal
+  --allow-cidr value          an address range the sandbox may connect to (203.0.113.0/24, 2001:db8::/32, or one address); repeatable or comma separated
+  --allow-domain value        the sandbox connects only to what --allow-domain and --allow-cidr name: a domain (github.com) or every name under one (*.github.com); repeatable or comma separated. Names resolve through the sandbox's system resolver only; an unlisted name does not resolve
+  --auto-lease                a macOS sandbox in line for a Mac (implies --queue): start it as soon as a Mac is reserved, which starts the Mac's 24-hour lease and its billing, instead of emailing you an offer to take with instabox start
+  --auto-suspend duration     pause the sandbox once it has been idle this long (default 30m; paid plans: 5m-30m in whole minutes, or 0: idle pause off; below 5m, above 30m or a part minute is refused). The free sandbox is fixed at 30m: another value is refused, nothing created (instabox.sh/docs/machines/auto-pause). A macOS sandbox has no idle pause (0 only). Independent of --max-run-minutes
+  --block-outbound            the sandbox connects to nothing on the internet (SSH, exec and published ports into it still work); where the server offers network policies
+  --delete-after duration     delete the sandbox, whatever its state, this long after it is created (1m-24h; default: never), e.g. a CI job's cap for when it dies before its own rm
+  --devcontainer              --devcontainer [PATH|DIR]: apply this devcontainer.json (default: .devcontainer/devcontainer.json or .devcontainer.json here) once the sandbox runs: push the workspace into workspaceFolder, set containerEnv/remoteEnv, install features, run onCreate/updateContent/postCreate/postStartCommand there (each up to --setup-timeout), print what was applied and skipped; --name defaults to its name. The image or Dockerfile is not booted (a sandbox is a VM template); a step fails: exit with its code, the sandbox kept
+  --env value                 an environment variable for the whole sandbox, KEY=VALUE (repeatable): every login shell exports it (exec, ssh, the terminal), after starts and resumes too. Not for secrets you want hidden: anything in the sandbox can read it (use instabox secrets for API keys)
+  --env-file string           read KEY=VALUE lines (a .env file; - for stdin) into the sandbox's environment; --env wins for the same name
+  --fail-fast                 when no host has room right now, fail at once with no_capacity (exit 75) and create nothing, instead of accepting the create and failing it after
+  --gpu string                GPUs for the sandbox (paid plans): TYPE for one, or TYPE:COUNT (e.g. l4, l4:2); the template defaults to gpu and the size to the type's first, its vCPUs and memory per GPU. With --snapshot of a GPU sandbox: another count of the snapshot's GPU type (e.g. l4:4 from a one-GPU snapshot), sized for that count; default: the snapshot's own
+  --idempotency-key string    send this Idempotency-Key (1-200 printable ASCII characters) instead of a generated one: a retry with the same key and flags returns the first request's operation and creates nothing more; --json adds it as idempotencyKey
+  --json                      print the sandbox (with --no-wait: the operation; with --setup-file: plus setup, the script's exitCode, stdout, stderr, signal, timedOut, truncated, durationMs; with --devcontainer: plus devcontainer, its config, workspaceFolder, status, failedStep, applied, skipped, ports and steps) as JSON; a rerun that continues an earlier unfinished create of the same arguments adds resumed: true
+  --max-run-minutes int       pause after this many running minutes, even during activity (a macOS sandbox stops instead); -1: unlimited, 0: immediately (free: managed by the service; paid: default -1)
+  --mem-mib int               memory (MiB) of that size, with --vcpus (free: 8192; Pro: 4096, 8192 or 16384; Builder: 4096 up to 32768; Team: 4096 up to 65536); omit for the default, 8192
+  --meta value                metadata key=value (repeatable; find the sandboxes later with ls --meta key=value)
+  --name string               sandbox name: 1-63 lowercase letters, digits or '-', starting with a letter or digit; capitals are stored lowercase (default: a random one like brave-otter-4821)
+  --no-vault                  do not inject Vault items; Secret selections are independent
+  --no-wait                   return once the operation is accepted
+  --org string                the org (ID or name) to put the sandbox in (default: the default workspace, else your personal org; from a snapshot: the snapshot's)
+  --output json               json (same as --json; -o and --format work too) or table (no JSON, even when piped)
+  --queue                     when no GPU of the type is free, wait in line for one instead of failing with no_capacity: the sandbox stays stopped, holding no GPU, until one frees up, and its place in line is printed until it runs (Ctrl-C stops watching and leaves it queued; instabox gpu queue cancel ID stops waiting). A macOS sandbox waits for a Mac of its model the same way: the command returns once it is queued, you are emailed when a Mac is reserved for it, and instabox start within the offer takes the Mac (instabox stop or rm stops waiting)
+  --queue-timeout duration    how long to wait in line for a GPU, 1m-24h (default 1h; implies --queue); past it a create's sandbox is deleted, a start's stays stopped with its disks. A macOS sandbox: 1m-168h (default 168h)
+  --ready-timeout duration    if the sandbox is not running this long after create sends the request (1s-1h), try to delete it and exit 6 (create_timeout) within seconds; Ctrl-C while waiting does the same (exit 130). A sandbox whose create is still running cannot be deleted yet: it is left (--json: deleted false, createRunning true) for instabox rm once its create ends; --delete-after is a backstop. Bounds the create, not the sandbox's life: once ready it runs as usual. The setup script and devcontainer are not counted (--setup-timeout bounds them)
+  --secret-env value          export a direct Secret's real value as a variable, VAR=SECRET or SECRET (same name) (repeatable; none: no direct Secrets). Code in the sandbox can read it
+  --secret-file value         write a direct Secret's real value as a file, PATH=SECRET, PATH relative to the sandbox's home directory (e.g. .ssh/id_ed25519); the value stays on tmpfs and PATH links to it (repeatable). Code in the sandbox can read it
+  --secrets string            Secrets to select: all, none, comma-separated names, or a JSON array
+  --setup-file string         once the sandbox runs, run this script (at most 64 KB; - for stdin) in HOME; it fails: exit with its code, the sandbox kept
+  --setup-timeout duration    kill the setup script after this long (at most 10m) (default 10m0s)
+  --snapshot string           start from this snapshot (ID or name) instead of a template
+  --template string           template ID, or ID@VERSION to pin a version (instabox templates); the free plan creates from agent-browser, android, omarchy or ci only, a paid plan from any (default agent-browser)
+  --template-version string   template version (default: the one instabox templates tags latest)
+  --user string               the sandbox's Linux user (default: your username; from a snapshot: the snapshot's)
+  --vcpus int                 vCPUs of one of your plan's sizes, with --mem-mib (free: 4; Pro: 2, 4 or 8; Builder: 2 up to 16; Team: 2 up to 32; instabox workspace ls --json lists them as allowedSpecs; with --snapshot of one with sizeLocked, only the size of the sandbox it was saved from, which it gets); omit for the default, 4
+  --wait-setup                with --setup-file: return once the script has finished, with its exit status (the default and only mode); its state stays in the sandbox's metadata: setupStatus, setupExitCode, setupLog
+
+Environment:
+  INSTABOX_API_KEY   an API key (ibk_...) to use instead of the signed-in account
+  INSTABOX_API_URL   the API server (or INSTABOX_SERVER; default https://api.instabox.sh)
+
+Examples:
+  instabox create --name dev
+  instabox create --name mac --template macos --accept-24h-minimum
+  instabox create --name job-1 --meta session=abc --ready-timeout 2m --json
+  instabox create --name api --env NODE_ENV=production --env-file ./app.env
+  instabox create --name ci --snapshot base --meta purpose=ci --no-wait
+  instabox create --name render-1 --snapshot gpu-base --gpu l4:4
+  instabox create --name gpu-train-1 --gpu h100 --queue --queue-timeout 4h
+  instabox create --name web --setup-file ./setup.sh
+  instabox create --name ci-42 --delete-after 1h --json
+  instabox create --devcontainer
+  instabox create --name api --devcontainer ./services/api --json

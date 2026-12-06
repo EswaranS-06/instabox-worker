@@ -1,0 +1,33 @@
+usage: instabox webhooks <command>
+
+  ls [--org O] [--json]             List an org's webhook endpoints.
+  create URL [--event TYPE ...] [--description D] [--disabled] [--org O] [--json]
+      Register an https endpoint; no --event subscribes to every event type.
+      Prints the signing secret once: store it to verify requests.
+  get ID [--org O] [--json]         Show one endpoint.
+  update ID [--url URL] [--event TYPE ...] [--description D] [--enable|--disable] [--org O] [--json]
+      Change an endpoint; --event replaces its event types.
+  rm ID [--yes] [--org O] [--json]  Delete an endpoint and its delivery log; asks first unless --yes.
+  rotate ID [--org O] [--json]      New signing secret; the old one also signs for 24 hours.
+  test ID [--org O] [--json]        Send a webhook.test event now.
+  deliveries ID [--limit N] [--cursor C] [--org O] [--json]
+      Recent deliveries, newest first, with each attempt's result.
+  retry ID DELIVERY [--org O] [--json]
+      Send a finished delivery once more.
+  events [--json]                   List the event types.
+
+Every subcommand takes --json (or -o json): it prints JSON, and a failure
+prints {"error":{"code","message",...}} on stdout.
+
+Events: sandbox.created, sandbox.started (ready: create, start, resume, wake),
+sandbox.stopped, sandbox.suspended, sandbox.error, sandbox.deleted, and
+snapshot.created, snapshot.failed, snapshot.deleted.
+
+Org: --org, else your default workspace (workspace use), else your personal
+org; with an API key (INSTABOX_API_KEY), the key's org. Its
+owner and admins manage webhooks: signed in, or with an API key of that org
+(machines:read for ls, get and deliveries; machines:delete for rm;
+machines:write for the rest).
+Requests are signed per Standard Webhooks: headers webhook-id,
+webhook-timestamp and webhook-signature, v1,base64(HMAC-SHA256(secret,
+"<webhook-id>.<webhook-timestamp>.<body>")). See https://instabox.sh/docs/webhooks.

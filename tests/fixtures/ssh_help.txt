@@ -1,0 +1,22 @@
+Usage: instabox ssh <id-or-name> [--no-paste] [-- ssh args or command]
+
+Open an SSH session to a running sandbox, or run a command over SSH. It is interactive:
+--json right after the sandbox fails with the JSON error code json_unsupported (use exec --json).
+In a session (macOS, or Linux with xclip/wl-paste), Ctrl+V with an image on this computer's clipboard
+uploads it to the sandbox's /tmp and pastes its path, which Claude Code attaches as an image; Ctrl+C cancels a slow upload.
+That includes Ctrl+V in vim (visual block) or readline (quoted insert): use --no-paste (or INSTABOX_NO_PASTE=1)
+to send the key as is. Only PNG images are pasted; a failed paste rings the terminal bell.
+
+Flags:
+  --json          not supported: ssh is interactive, so --json fails with error code json_unsupported (use exec --json)
+  --no-paste      send Ctrl+V as is, never as a paste of this computer's clipboard image
+  --output json   json (same as --json; -o and --format work too) or table (no JSON, even when piped)
+  --ttl int       certificate lifetime in seconds (default: server default)
+
+Environment:
+  INSTABOX_API_KEY   an API key (ibk_...) to use instead of the signed-in account
+  INSTABOX_API_URL   the API server (or INSTABOX_SERVER; default https://api.instabox.sh)
+
+Examples:
+  instabox ssh dev
+  instabox ssh dev -- uname -a

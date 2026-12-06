@@ -1,0 +1,35 @@
+Usage: instabox snapshot import IMAGE --name N [flags]
+
+Build a snapshot from a Docker/OCI image, so sandboxes can be created from that image
+(create --snapshot N). A throwaway sandbox pulls the image with Docker and lays its
+filesystem over its own, keeping what makes a sandbox bootable and reachable
+(systemd, sshd, sudo, the user database, the package database, instabox's files, and the
+shared libraries both have); it is restarted to prove the result boots and answers exec,
+saved as a root-only snapshot and deleted. The image's ENV reaches every session, and its
+ENTRYPOINT and CMD run as instabox-image.service (--no-entrypoint: they do not). Private
+images: --registry-username with INSTABOX_REGISTRY_PASSWORD or --registry-password-stdin.
+Takes a few minutes; the builder is an agent-browser sandbox (--template). See https://instabox.sh/docs/custom-images.
+
+Flags:
+  --builder-name string        the throwaway sandbox's name; capitals are stored lowercase (default: import-<8 hex digits>)
+  --description string         description (default: the image reference and digest)
+  --fail-fast                  when no host has room right now, fail at once with no_capacity (exit 75) and create nothing, instead of accepting the create and failing it after
+  --json                       print one JSON object (snapshot, image, digest, os, service, command, verified, serviceState, builder, builderId, builderKept, warnings, durationMs)
+  --keep-builder               keep the throwaway sandbox afterwards, also when the import fails (default: deleted)
+  --name string                snapshot name (required): 1-128 letters, digits, '.', '_' or '-', starting with a letter or digit and not with sn_ or im_
+  --no-entrypoint              do not run the image's ENTRYPOINT and CMD as a service (instabox-image.service) in sandboxes from the snapshot
+  --no-verify                  skip the restart that proves the imported root boots and answers exec (faster; a broken import then shows at the first create)
+  --output json                json (same as --json; -o and --format work too) or table (no JSON, even when piped)
+  --platform string            the image's platform to pull (sandboxes run linux/amd64) (default linux/amd64)
+  --registry-password-stdin    read the registry password from standard input
+  --registry-username string   sign in to the image's registry as this user; the password comes from INSTABOX_REGISTRY_PASSWORD or --registry-password-stdin
+  --template string            template of the throwaway sandbox the image is imported in; it needs Docker (agent-browser) (default agent-browser)
+  --timeout duration           give up on the pull and overlay after this long (1m-12h) (default 30m0s)
+
+Environment:
+  INSTABOX_REGISTRY_PASSWORD   
+
+Examples:
+  instabox snapshot import python:3.12 --name py312
+  instabox create --name dev --snapshot py312
+  instabox snapshot import ghcr.io/acme/tool:1.4 --name tool --registry-username bot --registry-password-stdin < token.txt

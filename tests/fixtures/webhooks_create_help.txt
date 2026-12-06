@@ -1,0 +1,9 @@
+Usage: instabox webhooks create [flags]
+
+Flags:
+  --description string   what the endpoint is for
+  --disabled             create it disabled
+  --event value          event type to send (repeatable or comma separated; default: all)
+  --json                 print JSON
+  --org string           org ID or name (default: the default workspace, else your personal org)
+  --output json          json (same as --json; -o and --format work too) or table (no JSON, even when piped)
