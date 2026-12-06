@@ -414,26 +414,143 @@ async function loadAccounts(env) {
 }
 
 /**
+ * Runs an async worker over items with bounded concurrency.
+ * @template T, R
+ * @param {T[]} items @param {number} limit @param {(item: T, index: number) => Promise<R>} fn
+ * @returns {Promise<R[]>}
+ */
+async function mapWithConcurrency(items, limit, fn) {
+  /** @type {R[]} */
+  const results = new Array(items.length);
+  let next = 0;
+  const count = Math.max(1, Math.min(limit, items.length));
+  const workers = Array.from({ length: count }, async () => {
+    while (next < items.length) {
+      const idx = next++;
+      results[idx] = await fn(items[idx], idx);
+    }
+  });
+  await Promise.all(workers);
+  return results;
+}
+
+/**
  * Upserts a machine row on sandbox.* webhooks (first_seen on insert only, last_started on sandbox.started).
+ * sandbox.deleted sets deleted_at = now; other sandbox.* events clear deleted_at and store state.
  * Never throws so it cannot block Slack delivery.
  * @param {Env} env
- * @param {{ machineId: string, orgId: string, name: string | null, isStarted: boolean, now: string }} info
+ * @param {{ machineId: string, orgId: string, name: string | null, state?: string | null, isStarted?: boolean, isDeleted?: boolean, now: string }} info
  */
-async function upsertMachineOnWebhook(env, { machineId, orgId, name, isStarted, now }) {
+async function upsertMachineOnWebhook(env, { machineId, orgId, name, state = null, isStarted = false, isDeleted = false, now }) {
   if (!env.DB) return;
+  const nextState = typeof state === "string" && state.trim()
+    ? state.trim()
+    : (isDeleted ? "deleted" : (isStarted ? "running" : null));
+  const deletedAt = isDeleted ? now : null;
   try {
     await env.DB.prepare(
-      `INSERT INTO machines (machine_id, org_id, name, first_seen, last_started, last_seen, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO machines (machine_id, org_id, name, first_seen, last_started, last_seen, updated_at, state, deleted_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(machine_id) DO UPDATE SET
          org_id = excluded.org_id,
          name = COALESCE(excluded.name, machines.name),
+         state = COALESCE(excluded.state, machines.state),
+         deleted_at = excluded.deleted_at,
          last_started = COALESCE(excluded.last_started, machines.last_started),
          last_seen = excluded.last_seen,
          updated_at = excluded.updated_at`
-    ).bind(machineId, orgId, name, now, isStarted ? now : null, now, now).run();
+    ).bind(machineId, orgId, name, now, isStarted ? now : null, now, now, nextState, deletedAt).run();
   } catch (err) {
     console.error("machine upsert failed:", String(err));
+  }
+}
+
+/**
+ * Counts live (non-deleted) machines for an org in D1.
+ * @param {Env} env @param {string} orgId @returns {Promise<number>}
+ */
+async function liveMachineCount(env, orgId) {
+  if (!env.DB || !orgId) return 0;
+  try {
+    const { results } = await env.DB.prepare(
+      "SELECT COUNT(*) AS cnt FROM machines WHERE org_id = ? AND deleted_at IS NULL"
+    ).bind(orgId).all();
+    return Number(results?.[0]?.cnt ?? 0);
+  } catch (err) {
+    console.error("liveMachineCount failed:", String(err));
+    return 0;
+  }
+}
+
+/**
+ * Reconciles live machines for one org against GET /v1/machines?limit=20.
+ * Upserts every returned machine (clearing deleted_at) and marks unreturned rows
+ * of that org as deleted_at = now. Changes nothing if the API call fails.
+ * @param {Env} env @param {string} orgId @param {AccountsData | null} [accountsData]
+ * @returns {Promise<{ ok: boolean, live: number, removed: number }>}
+ */
+async function reconcileOrg(env, orgId, accountsData = null) {
+  if (!env.DB || !orgId) return { ok: false, live: 0, removed: 0 };
+  try {
+    const accounts = accountsData ?? (await loadAccounts(env));
+    const key = accounts.keys?.[orgId];
+    if (!key) return { ok: false, live: 0, removed: 0 };
+
+    const res = await instabox(env, key, "GET", "/v1/machines?limit=20");
+    if (!res.ok || !Array.isArray(res.data?.machines)) {
+      return { ok: false, live: 0, removed: 0 };
+    }
+
+    const now = new Date().toISOString();
+    const machines = res.data.machines;
+    /** @type {string[]} */
+    const liveIds = [];
+
+    for (const m of machines) {
+      if (!m?.id) continue;
+      const machineId = String(m.id);
+      liveIds.push(machineId);
+      const name = typeof m.name === "string" ? m.name : null;
+      const state = typeof m.state === "string" && m.state.trim() ? m.state.trim() : null;
+      const lastStarted = typeof m.runStartedAt === "string"
+        ? m.runStartedAt
+        : (m.state === "running" ? now : null);
+      await env.DB.prepare(
+        `INSERT INTO machines (machine_id, org_id, name, first_seen, last_started, last_seen, updated_at, state, deleted_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)
+         ON CONFLICT(machine_id) DO UPDATE SET
+           org_id = excluded.org_id,
+           name = COALESCE(excluded.name, machines.name),
+           state = COALESCE(excluded.state, machines.state),
+           deleted_at = NULL,
+           last_started = COALESCE(excluded.last_started, machines.last_started),
+           last_seen = excluded.last_seen,
+           updated_at = excluded.updated_at`
+      ).bind(machineId, orgId, name, now, lastStarted, now, now, state).run();
+    }
+
+    let removed = 0;
+    if (liveIds.length > 0) {
+      const placeholders = liveIds.map(() => "?").join(",");
+      const delRes = await env.DB.prepare(
+        `UPDATE machines
+         SET deleted_at = ?, updated_at = ?
+         WHERE org_id = ? AND deleted_at IS NULL AND machine_id NOT IN (${placeholders})`
+      ).bind(now, now, orgId, ...liveIds).run();
+      removed = Number(delRes?.meta?.changes ?? 0);
+    } else {
+      const delRes = await env.DB.prepare(
+        `UPDATE machines
+         SET deleted_at = ?, updated_at = ?
+         WHERE org_id = ? AND deleted_at IS NULL`
+      ).bind(now, now, orgId).run();
+      removed = Number(delRes?.meta?.changes ?? 0);
+    }
+
+    return { ok: true, live: liveIds.length, removed };
+  } catch (err) {
+    console.error(`reconcileOrg failed for ${orgId}:`, String(err));
+    return { ok: false, live: 0, removed: 0 };
   }
 }
 
@@ -447,7 +564,7 @@ async function getNotes(env, ids) {
   try {
     const placeholders = clean.map(() => "?").join(",");
     const { results } = await env.DB.prepare(
-      `SELECT machine_id, org_id, name, purpose, project, notes, first_seen, last_started, last_seen, updated_by, updated_at
+      `SELECT machine_id, org_id, name, purpose, project, notes, state, deleted_at, first_seen, last_started, last_seen, updated_by, updated_at
        FROM machines WHERE machine_id IN (${placeholders})`
     ).bind(...clean).all();
     /** @type {Record<string, any>} */
@@ -1376,9 +1493,9 @@ const stripControlMulti = (v) => String(v ?? "").replace(/[\x00-\x09\x0B-\x1F\x7
 /**
  * Builds the Slack modal view for editing a machine note.
  * Pure function for easy testing.
- * @param {{ channelId: string, machineId?: string | null, machines: any[], orgNames: Record<string, string> }} opts
+ * @param {{ channelId: string, machineId?: string | null, machines: any[], orgNames: Record<string, string>, deletedPurposes?: Record<string, string> }} opts
  */
-function buildNoteModal({ channelId, machineId = null, machines, orgNames }) {
+function buildNoteModal({ channelId, machineId = null, machines, orgNames, deletedPurposes = {} }) {
   const metaObj = { channel_id: String(channelId ?? "") };
   if (machineId) metaObj.machine_id = String(machineId);
   const private_metadata = cut(JSON.stringify(metaObj), MAX_PRIVATE_METADATA);
@@ -1465,7 +1582,12 @@ function buildNoteModal({ channelId, machineId = null, machines, orgNames }) {
 
   /** @type {any} */
   const purposeEl = { type: "plain_text_input", action_id: "purpose", max_length: MAX_PURPOSE_LEN };
-  if (selectedRow?.purpose) purposeEl.initial_value = cut(String(selectedRow.purpose), MAX_PURPOSE_LEN);
+  const existingPurpose = String(selectedRow?.purpose ?? "").trim();
+  const fallbackPurpose = selectedRow && !existingPurpose && selectedRow.org_id
+    ? String(deletedPurposes?.[selectedRow.org_id] ?? "").trim()
+    : "";
+  const prefillPurpose = existingPurpose || fallbackPurpose;
+  if (prefillPurpose) purposeEl.initial_value = cut(prefillPurpose, MAX_PURPOSE_LEN);
 
   /** @type {any} */
   const notesEl = { type: "plain_text_input", action_id: "notes", multiline: true, max_length: MAX_NOTES_LEN };
@@ -1479,7 +1601,7 @@ function buildNoteModal({ channelId, machineId = null, machines, orgNames }) {
     close: { type: "plain_text", text: "Cancel" },
     private_metadata,
     blocks: [
-      { type: "input", block_id: NOTE_BLOCK_MACHINE, label: { type: "plain_text", text: "Machine" }, element: selectEl },
+      { type: "input", block_id: NOTE_BLOCK_MACHINE, dispatch_action: true, label: { type: "plain_text", text: "Machine" }, element: selectEl },
       { type: "input", block_id: NOTE_BLOCK_PROJECT, optional: true, label: { type: "plain_text", text: "Project" }, element: projectEl },
       { type: "input", block_id: NOTE_BLOCK_PURPOSE, optional: false, label: { type: "plain_text", text: "Purpose" }, element: purposeEl },
       { type: "input", block_id: NOTE_BLOCK_NOTES, optional: true, label: { type: "plain_text", text: "Notes" }, element: notesEl },
@@ -1514,14 +1636,14 @@ function buildNoteSavedView({ account, machineName, project, purpose }) {
 }
 
 /**
- * Fetches tracked machines from D1 for the note modal.
+ * Fetches live tracked machines from D1 for the note modal.
  * @param {Env} env @returns {Promise<any[]>}
  */
 async function listMachinesForModal(env) {
   if (!env.DB) return [];
   try {
     const { results } = await env.DB.prepare(
-      "SELECT machine_id, org_id, name, purpose, project, notes, last_seen FROM machines ORDER BY last_seen DESC LIMIT 200"
+      "SELECT machine_id, org_id, name, purpose, project, notes, state, last_seen FROM machines WHERE deleted_at IS NULL ORDER BY last_seen DESC LIMIT 200"
     ).all();
     return Array.isArray(results) ? results : [];
   } catch (err) {
@@ -1531,23 +1653,52 @@ async function listMachinesForModal(env) {
 }
 
 /**
- * Calls Slack views.open with SLACK_BOT_TOKEN.
- * @param {Env} env @param {unknown} triggerId @param {any} view
+ * Fetches the latest non-empty purpose from previously deleted machines per org_id.
+ * @param {Env} env @returns {Promise<Record<string, string>>}
+ */
+async function listDeletedOrgPurposes(env) {
+  if (!env.DB) return {};
+  try {
+    const { results } = await env.DB.prepare(
+      `SELECT org_id, purpose
+       FROM machines
+       WHERE deleted_at IS NOT NULL
+         AND purpose IS NOT NULL
+         AND TRIM(purpose) != ''
+       ORDER BY COALESCE(deleted_at, updated_at, last_seen) DESC`
+    ).all();
+    /** @type {Record<string, string>} */
+    const map = {};
+    for (const row of results ?? []) {
+      const orgId = String(row?.org_id ?? "").trim();
+      const purpose = String(row?.purpose ?? "").trim();
+      if (orgId && purpose && !(orgId in map)) {
+        map[orgId] = purpose;
+      }
+    }
+    return map;
+  } catch (err) {
+    console.error("listDeletedOrgPurposes failed:", String(err));
+    return {};
+  }
+}
+
+/**
+ * Calls a Slack Web API JSON endpoint with SLACK_BOT_TOKEN.
+ * @param {Env} env @param {string} method @param {Record<string, unknown>} body
  * @returns {Promise<{ ok: boolean, error?: string }>}
  */
-async function openSlackModal(env, triggerId, view) {
+async function callSlackApi(env, method, body) {
   const token = String(env.SLACK_BOT_TOKEN ?? "").trim();
   if (!token) return { ok: false, error: "missing_slack_bot_token" };
-  const tid = String(triggerId ?? "").trim();
-  if (!tid) return { ok: false, error: "missing_trigger_id" };
   try {
-    const res = await fetch("https://slack.com/api/views.open", {
+    const res = await fetch(`https://slack.com/api/${method}`, {
       method: "POST",
       headers: {
         "content-type": "application/json",
         authorization: `Bearer ${token}`,
       },
-      body: JSON.stringify({ trigger_id: tid, view }),
+      body: JSON.stringify(body),
     });
     /** @type {any} */
     let data = null;
@@ -1563,6 +1714,28 @@ async function openSlackModal(env, triggerId, view) {
   } catch (err) {
     return { ok: false, error: String(err) };
   }
+}
+
+/**
+ * Calls Slack views.open with SLACK_BOT_TOKEN.
+ * @param {Env} env @param {unknown} triggerId @param {any} view
+ * @returns {Promise<{ ok: boolean, error?: string }>}
+ */
+async function openSlackModal(env, triggerId, view) {
+  const tid = String(triggerId ?? "").trim();
+  if (!tid) return { ok: false, error: "missing_trigger_id" };
+  return callSlackApi(env, "views.open", { trigger_id: tid, view });
+}
+
+/**
+ * Calls Slack views.update with SLACK_BOT_TOKEN.
+ * @param {Env} env @param {unknown} viewId @param {any} view
+ * @returns {Promise<{ ok: boolean, error?: string }>}
+ */
+async function updateSlackModal(env, viewId, view) {
+  const vid = String(viewId ?? "").trim();
+  if (!vid) return { ok: false, error: "missing_view_id" };
+  return callSlackApi(env, "views.update", { view_id: vid, view });
 }
 
 /**
@@ -1612,7 +1785,7 @@ async function handleNoteModalSubmission(env, payload) {
   if (machineId) {
     try {
       const { results } = await env.DB.prepare(
-        "SELECT machine_id, org_id, name FROM machines WHERE machine_id = ? LIMIT 1"
+        "SELECT machine_id, org_id, name FROM machines WHERE machine_id = ? AND deleted_at IS NULL LIMIT 1"
       ).bind(machineId).all();
       row = results?.[0] ?? null;
     } catch (err) {
@@ -1674,8 +1847,18 @@ async function openNoteModalFromButton(env, payload) {
   }
 
   const machineId = String(val?.m ?? "");
-  const [accountsData, machines] = await Promise.all([loadAccounts(env), listMachinesForModal(env)]);
-  const view = buildNoteModal({ channelId, machineId: machineId || null, machines, orgNames: accountsData.orgNames });
+  const [accountsData, machines, deletedPurposes] = await Promise.all([
+    loadAccounts(env),
+    listMachinesForModal(env),
+    listDeletedOrgPurposes(env),
+  ]);
+  const view = buildNoteModal({
+    channelId,
+    machineId: machineId || null,
+    machines,
+    orgNames: accountsData.orgNames,
+    deletedPurposes,
+  });
   const opened = await openSlackModal(env, payload?.trigger_id, view);
   if (!opened.ok) {
     await postToResponseUrl(responseUrl, {
@@ -1686,7 +1869,43 @@ async function openNoteModalFromButton(env, payload) {
 }
 
 /**
- * Refreshes tracked machines from InstaBox API for all configured accounts.
+ * Updates the /note modal when a user chooses a machine from the dropdown,
+ * prefilling fields and falling back to a previously deleted org purpose if empty.
+ * @param {Env} env @param {any} payload
+ */
+async function handleNoteModalMachineSelect(env, payload) {
+  /** @type {any} */
+  let meta = {};
+  try {
+    meta = JSON.parse(String(payload?.view?.private_metadata ?? "{}"));
+  } catch {
+    meta = {};
+  }
+  const userId = String(payload?.user?.id ?? "");
+  const channelId = String(meta?.channel_id ?? "");
+  if (authorize(env, userId, channelId)) return;
+
+  const machineId = String(payload?.actions?.[0]?.selected_option?.value ?? "").trim();
+  const viewId = String(payload?.view?.id ?? "").trim();
+  if (!machineId || !viewId) return;
+
+  const [accountsData, machines, deletedPurposes] = await Promise.all([
+    loadAccounts(env),
+    listMachinesForModal(env),
+    listDeletedOrgPurposes(env),
+  ]);
+  const view = buildNoteModal({
+    channelId,
+    machineId,
+    machines,
+    orgNames: accountsData.orgNames,
+    deletedPurposes,
+  });
+  await updateSlackModal(env, viewId, view);
+}
+
+/**
+ * Reconciles tracked machines from InstaBox API for all configured accounts (max 5 in parallel).
  * @param {Env} env @param {AccountsData} accountsData @param {unknown} responseUrl
  */
 async function refreshMachines(env, accountsData, responseUrl) {
@@ -1695,42 +1914,22 @@ async function refreshMachines(env, accountsData, responseUrl) {
     return;
   }
 
-  const entries = Object.entries(accountsData.keys).filter(([, key]) => Boolean(key));
-  const now = new Date().toISOString();
-  const settled = await Promise.all(
-    entries.map(async ([orgId, key]) => {
-      try {
-        const res = await instabox(env, key, "GET", "/v1/machines?limit=20");
-        if (!res.ok) return { orgId, ok: false, machines: [] };
-        const machines = Array.isArray(res.data?.machines) ? res.data.machines : [];
-        return { orgId, ok: true, machines };
-      } catch {
-        return { orgId, ok: false, machines: [] };
-      }
-    })
-  );
+  const orgIds = Object.entries(accountsData.keys)
+    .filter(([, key]) => Boolean(key))
+    .map(([orgId]) => orgId);
+  const settled = await mapWithConcurrency(orgIds, 5, (orgId) => reconcileOrg(env, orgId, accountsData));
 
-  let machineCount = 0;
-  let accountCount = 0;
+  let liveCount = 0;
+  let removedCount = 0;
   for (const item of settled) {
-    if (!item.ok) continue;
-    accountCount += 1;
-    for (const m of item.machines) {
-      if (!m?.id) continue;
-      await upsertMachineOnWebhook(env, {
-        machineId: String(m.id),
-        orgId: item.orgId,
-        name: typeof m.name === "string" ? m.name : null,
-        isStarted: m.state === "running",
-        now,
-      });
-      machineCount += 1;
-    }
+    if (!item?.ok) continue;
+    liveCount += item.live;
+    removedCount += item.removed;
   }
 
   await postToResponseUrl(responseUrl, {
     response_type: "ephemeral",
-    text: `${machineCount} machines from ${accountCount} accounts`,
+    text: `${liveCount} live machines, ${removedCount} removed`,
   });
 }
 
@@ -1810,10 +2009,12 @@ async function handleNoteCommand(form, env, accountsData) {
 
   let machineId = "";
   let machineName = "";
+  /** @type {string | null} */
+  let machineState = null;
 
   try {
     const { results } = await env.DB.prepare(
-      "SELECT machine_id, name FROM machines WHERE org_id = ? ORDER BY last_seen DESC LIMIT 1"
+      "SELECT machine_id, name FROM machines WHERE org_id = ? AND deleted_at IS NULL ORDER BY last_seen DESC LIMIT 1"
     ).bind(resolved.orgId).all();
 
     if (results?.[0]?.machine_id) {
@@ -1838,6 +2039,7 @@ async function handleNoteCommand(form, env, accountsData) {
       if (first?.id) {
         machineId = String(first.id);
         machineName = String(first.name ?? machineId);
+        machineState = typeof first.state === "string" && first.state.trim() ? first.state.trim() : null;
       }
     } catch (err) {
       console.error("InstaBox API machine lookup failed:", String(err));
@@ -1856,13 +2058,15 @@ async function handleNoteCommand(form, env, accountsData) {
 
   try {
     await env.DB.prepare(
-      `INSERT INTO machines (machine_id, org_id, name, purpose, project, first_seen, last_seen, updated_by, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO machines (machine_id, org_id, name, purpose, project, first_seen, last_seen, updated_by, updated_at, state, deleted_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
        ON CONFLICT(machine_id) DO UPDATE SET
          org_id = excluded.org_id,
          name = COALESCE(excluded.name, machines.name),
          purpose = excluded.purpose,
          project = COALESCE(excluded.project, machines.project),
+         state = COALESCE(excluded.state, machines.state),
+         deleted_at = NULL,
          updated_by = excluded.updated_by,
          updated_at = excluded.updated_at`
     ).bind(
@@ -1874,7 +2078,8 @@ async function handleNoteCommand(form, env, accountsData) {
       now,
       now,
       userId,
-      now
+      now,
+      machineState
     ).run();
   } catch (err) {
     console.error("save note failed:", String(err));
@@ -1931,7 +2136,7 @@ async function handleMachinesCommand(env, accountsData) {
 
   try {
     const { results } = await env.DB.prepare(
-      "SELECT machine_id, org_id, name, purpose, project, last_started, last_seen FROM machines ORDER BY last_seen DESC LIMIT 20"
+      "SELECT machine_id, org_id, name, purpose, project, state, last_started, last_seen FROM machines WHERE deleted_at IS NULL ORDER BY last_seen DESC LIMIT 20"
     ).all();
 
     rows = Array.isArray(results) ? results : [];
@@ -2036,8 +2241,11 @@ async function handleSlashCommand(form, env, ctx) {
   if (command === "/note") {
     const text = String(form.get("text") ?? "").trim();
     if (!text) {
-      const machines = await listMachinesForModal(env);
-      const view = buildNoteModal({ channelId, machines, orgNames: accountsData.orgNames });
+      const [machines, deletedPurposes] = await Promise.all([
+        listMachinesForModal(env),
+        listDeletedOrgPurposes(env),
+      ]);
+      const view = buildNoteModal({ channelId, machines, orgNames: accountsData.orgNames, deletedPurposes });
       const opened = await openSlackModal(env, form.get("trigger_id"), view);
       if (!opened.ok) {
         return json({
@@ -2095,7 +2303,9 @@ async function handleSlackInteraction(req, env, ctx) {
   const base = (env.PUBLIC_URL ?? new URL(req.url).origin).replace(/\/$/, "");
   const actionId = String(payload?.actions?.[0]?.action_id ?? "");
   if (payload?.type === "block_actions") {
-    if (actionId === "ib_note") await openNoteModalFromButton(env, payload);
+    if (payload?.view?.callback_id === NOTE_MODAL_CALLBACK_ID && actionId === "machine_id") {
+      await handleNoteModalMachineSelect(env, payload);
+    } else if (actionId === "ib_note") await openNoteModalFromButton(env, payload);
     else if (actionId.startsWith("ib_m_")) ctx.waitUntil(runMenuAction(env, payload, actionId.slice(5), base));
     else if (actionId.startsWith("ib_") && actionId !== PICK_ACTION_ID) ctx.waitUntil(runCardAction(env, payload, base));
   }
@@ -2149,13 +2359,27 @@ async function handleInstaboxWebhook(req, env, url, ctx) {
   let machineRow = null;
   if (evType.startsWith("sandbox.") && ORG_ID.test(orgId) && MACHINE_ID.test(sandboxId)) {
     const now = typeof event.createdAt === "string" ? event.createdAt : new Date().toISOString();
-    ctx.waitUntil(upsertMachineOnWebhook(env, {
-      machineId: sandboxId,
-      orgId,
-      name: typeof sandbox?.name === "string" ? sandbox.name : null,
-      isStarted: evType === "sandbox.started",
-      now,
-    }));
+    const isDeleted = evType === "sandbox.deleted";
+    const evState = typeof event.data?.state === "string" && event.data.state.trim()
+      ? event.data.state.trim()
+      : (isDeleted ? "deleted" : null);
+    const bgSync = (async () => {
+      await upsertMachineOnWebhook(env, {
+        machineId: sandboxId,
+        orgId,
+        name: typeof sandbox?.name === "string" ? sandbox.name : null,
+        state: evState,
+        isStarted: evType === "sandbox.started",
+        isDeleted,
+        now,
+      });
+      if (evType === "sandbox.created" || evType === "sandbox.deleted") {
+        await reconcileOrg(env, orgId, accounts);
+      }
+    })().catch((err) => {
+      console.error("webhook background sync failed:", String(err));
+    });
+    ctx.waitUntil(bgSync);
     const notesMap = await getNotes(env, [sandboxId]);
     machineRow = notesMap[sandboxId] ?? null;
   }
@@ -2238,6 +2462,9 @@ export const __test = {
   accountLabel,
   menuAccounts,
   upsertMachineOnWebhook,
+  liveMachineCount,
+  reconcileOrg,
+  mapWithConcurrency,
   getNotes,
   parseNoteCommand,
   resolveAccountByLabel,
@@ -2245,8 +2472,12 @@ export const __test = {
   handleMachinesCommand,
   buildNoteModal,
   buildNoteSavedView,
+  listMachinesForModal,
+  listDeletedOrgPurposes,
   openSlackModal,
+  updateSlackModal,
   handleNoteModalSubmission,
+  handleNoteModalMachineSelect,
   openNoteModalFromButton,
   refreshMachines,
 };
