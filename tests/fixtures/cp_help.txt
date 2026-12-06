@@ -1,0 +1,27 @@
+Usage: instabox cp [-r] [-p] [--all] SRC DST
+
+Copy files scp-style: one of SRC and DST is SANDBOX:PATH (a relative PATH is from the
+sandbox's HOME). LOCAL to SANDBOX:PATH is push, SANDBOX:PATH to LOCAL is pull, with the same
+limits; -r copies directories, -p creates the destination's missing parents in the sandbox.
+A directory SRC into an existing directory DST lands in DST/<name>, as with cp -r: push dev app
+/data/w gives /data/w/app; a missing DST becomes the copy. SRC/ or SRC/. (or .) copies the contents
+into DST itself, as rsync src/ and cp -r src/. do: push dev app/ /data/w puts app's files in /data/w.
+With DST omitted (push without REMOTE, cp to SANDBOX:, pull without LOCAL) a directory always keeps
+its name: push dev . gives HOME/<dirname>, pull dev app/ gives ./app.
+
+Flags:
+  --all           in a git work tree, also copy untracked files git does not ignore
+  --json          print the result as JSON: {"sandbox", "id", "local", "remote", "kind", "files", "compressedBytes"}
+  --output json   json (same as --json; -o and --format work too) or table (no JSON, even when piped)
+  --p             create the destination's missing parent directories in the sandbox
+  --r             copy directories
+
+Environment:
+  INSTABOX_API_KEY   an API key (ibk_...) to use instead of the signed-in account
+  INSTABOX_API_URL   the API server (or INSTABOX_SERVER; default https://api.instabox.sh)
+
+Examples:
+  instabox cp ./x.tgz dev:/data/home/x.tgz
+  instabox cp dev:/data/home/x.tgz .
+  instabox cp -r ./src dev:app/
+  instabox cp -r ./src/. dev:app

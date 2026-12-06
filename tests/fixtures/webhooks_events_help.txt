@@ -1,0 +1,5 @@
+Usage: instabox webhooks events [flags]
+
+Flags:
+  --json          print JSON: {"events": [...]}
+  --output json   json (same as --json; -o and --format work too) or table (no JSON, even when piped)

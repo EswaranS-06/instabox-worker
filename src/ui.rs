@@ -14,13 +14,24 @@ pub fn render(f: &mut Frame, state: &mut AppState) {
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(1),  // Top status bar
-            Constraint::Min(6),     // Middle scrollable output
-            Constraint::Length(12), // Bottom always-visible command palette + input
+            Constraint::Min(6),     // Middle output pane (+ optional F1 help side panel)
+            Constraint::Length(15), // Bottom palette + hint bar + command input
         ])
         .split(area);
 
     render_top_bar(f, chunks[0], state);
-    render_output_pane(f, chunks[1], state);
+
+    if state.show_help_panel {
+        let mid = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
+            .split(chunks[1]);
+        render_output_pane(f, mid[0], state);
+        render_help_side_panel(f, mid[1], state);
+    } else {
+        render_output_pane(f, chunks[1], state);
+    }
+
     render_command_bar(f, chunks[2], state);
 
     if !matches!(state.modal, ModalState::None) {
@@ -47,15 +58,20 @@ fn render_top_bar(f: &mut Frame, area: Rect, state: &AppState) {
                     .fg(Color::White)
                     .add_modifier(Modifier::BOLD),
             ));
+            let org_part = acc
+                .org_id
+                .as_deref()
+                .map(|o| format!(" · {o}"))
+                .unwrap_or_default();
             spans.push(Span::styled(
-                format!(" ({})", acc.masked_key),
+                format!(" ({}{})", acc.masked_key, org_part),
                 Style::default().fg(Color::Cyan),
             ));
         }
         None => {
             spans.push(Span::styled("● ", Style::default().fg(Color::DarkGray)));
             spans.push(Span::styled(
-                "No account (run add-account)",
+                "No account (run account add)",
                 Style::default()
                     .fg(Color::Yellow)
                     .add_modifier(Modifier::BOLD),
@@ -124,28 +140,138 @@ fn render_output_pane(f: &mut Frame, area: Rect, state: &AppState) {
     f.render_widget(widget, area);
 }
 
+fn render_help_side_panel(f: &mut Frame, area: Rect, state: &AppState) {
+    let (title, body) = match state.highlighted_command() {
+        Some(cmd) if !cmd.raw_help.trim().is_empty() => {
+            (format!(" Help: instabox {} (F1/? close) ", cmd.id), cmd.raw_help.clone())
+        }
+        Some(cmd) => (
+            format!(" Help: {} (F1/? close) ", cmd.id),
+            format!(
+                "{}\n\nSynopsis:\n  {}\n\nKeybindings:\n  Ctrl+A / F2   Account switcher\n  Ctrl+R        Refresh metadata\n  Ctrl+C        Cancel command\n  Ctrl+Q        Quit\n  PgUp/PgDn     Scroll output\n  y / Ctrl+Y    Copy output (OSC52)",
+                cmd.description, cmd.synopsis
+            ),
+        ),
+        None => (
+            " Help (F1/? close) ".to_string(),
+            "Select a command to view its --help text.".to_string(),
+        ),
+    };
+    let p = Paragraph::new(body)
+        .block(
+            Block::default()
+                .title(title)
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::Cyan)),
+        )
+        .wrap(Wrap { trim: false });
+    f.render_widget(p, area);
+}
+
+fn render_hint_bar(f: &mut Frame, area: Rect, state: &mut AppState) {
+    let Some(hint) = state.current_hint() else {
+        let p = Paragraph::new(Line::styled(
+            "Type any instabox command; unmatched text runs as `instabox <text>`",
+            Style::default().fg(Color::DarkGray),
+        ))
+        .block(
+            Block::default()
+                .title(" Hint ")
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::Rgb(55, 75, 95))),
+        );
+        f.render_widget(p, area);
+        return;
+    };
+
+    let mut sig_spans = Vec::new();
+    for (idx, (text, is_cur, is_req)) in hint.slots.iter().enumerate() {
+        if idx > 0 {
+            sig_spans.push(Span::raw(" "));
+        }
+        let style = if *is_cur {
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Cyan)
+                .add_modifier(Modifier::BOLD)
+        } else if *is_req {
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD)
+        } else if idx == 0 {
+            Style::default()
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::Gray)
+        };
+        let wrapped = if *is_cur {
+            format!(
+                "[‹{}›]",
+                text.trim_matches(|c| c == '<' || c == '>' || c == '*')
+            )
+        } else {
+            text.clone()
+        };
+        sig_spans.push(Span::styled(wrapped, style));
+    }
+
+    let mut lines = vec![
+        Line::from(sig_spans),
+        Line::styled(hint.slot_description, Style::default().fg(Color::Cyan)),
+    ];
+    if let Some(ex) = hint.example {
+        lines.push(Line::styled(
+            format!("Example: {ex}"),
+            Style::default().fg(Color::DarkGray),
+        ));
+    }
+
+    let p = Paragraph::new(Text::from(lines)).block(
+        Block::default()
+            .title(" What next? ")
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(Color::Rgb(55, 85, 115))),
+    );
+    f.render_widget(p, area);
+}
+
 fn render_command_bar(f: &mut Frame, area: Rect, state: &mut AppState) {
     let split = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Min(4), Constraint::Length(3)])
+        .constraints([
+            Constraint::Min(4),    // Suggestion list
+            Constraint::Length(5), // Always-visible hint bar above input
+            Constraint::Length(3), // Input box
+        ])
         .split(area);
 
     if let Some(ref sess) = state.arg_session.clone() {
         let suggestions = state.arg_suggestions();
-        let step_label = sess
-            .command
-            .args
-            .get(sess.step_index)
-            .map(|a| {
-                format!(
-                    "Arg {}: {} (Enter to accept/run, Tab complete, Esc cancel)",
-                    sess.step_index + 1,
-                    a.name
-                )
-            })
-            .unwrap_or_else(|| {
-                "Optional flags (Enter to run, Tab complete, Esc cancel)".to_string()
-            });
+        let req_count = sess.command.args.iter().filter(|a| a.required).count();
+        let step_label = if let Some(ref fl) = sess.active_flag {
+            let k = fl
+                .kind
+                .as_ref()
+                .map(|x| x.label())
+                .unwrap_or_else(|| "value".to_string());
+            format!("Flag {} ({k}) — Enter set, Esc cancel", fl.name)
+        } else if let Some(arg) = sess.command.args.get(sess.step_index) {
+            let step_total = req_count.max(sess.command.args.len());
+            format!(
+                "Step {}/{}: {} ({}) — Enter pick/next, Tab complete, Esc back",
+                sess.step_index + 1,
+                step_total,
+                if arg.required {
+                    format!("*{}", arg.name)
+                } else {
+                    arg.name.clone()
+                },
+                arg.kind.label()
+            )
+        } else {
+            "Flags & optional slots — Tab inserts flag, Enter runs".to_string()
+        };
 
         let items: Vec<ListItem> = suggestions
             .iter()
@@ -171,6 +297,7 @@ fn render_command_bar(f: &mut Frame, area: Rect, state: &mut AppState) {
                 .border_style(Style::default().fg(Color::Cyan)),
         );
         f.render_widget(list, split[0]);
+        render_hint_bar(f, split[1], state);
 
         let preview = format!(
             "instabox {} {} {}",
@@ -184,7 +311,7 @@ fn render_command_bar(f: &mut Frame, area: Rect, state: &mut AppState) {
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(Color::LightBlue)),
         );
-        f.render_widget(input_box, split[1]);
+        f.render_widget(input_box, split[2]);
         return;
     }
 
@@ -254,7 +381,25 @@ fn render_command_bar(f: &mut Frame, area: Rect, state: &mut AppState) {
                 spans.push(Span::styled(ch.to_string(), st));
             }
 
-            let pad = 22usize.saturating_sub(cmd.id.chars().count());
+            let sig_tail = cmd
+                .synopsis
+                .strip_prefix(&cmd.id)
+                .unwrap_or("")
+                .trim_start();
+            if !sig_tail.is_empty() {
+                spans.push(Span::styled(
+                    format!(" {sig_tail}"),
+                    Style::default().fg(Color::LightCyan),
+                ));
+            }
+
+            let used_len = cmd.id.chars().count()
+                + if sig_tail.is_empty() {
+                    0
+                } else {
+                    sig_tail.chars().count() + 1
+                };
+            let pad = 34usize.saturating_sub(used_len).max(2);
             spans.push(Span::raw(" ".repeat(pad)));
             spans.push(Span::styled(
                 cmd.description.clone(),
@@ -282,7 +427,7 @@ fn render_command_bar(f: &mut Frame, area: Rect, state: &mut AppState) {
     }
 
     let palette_title = format!(
-        " Commands ({total_matches} shown · Up/Down move · Tab args · Enter run · Ctrl+A accounts) "
+        " Commands ({total_matches} shown · Up/Down move · Tab args · Enter run · F1/? help · Ctrl+A accounts) "
     );
     let list = List::new(items).block(
         Block::default()
@@ -291,6 +436,7 @@ fn render_command_bar(f: &mut Frame, area: Rect, state: &mut AppState) {
             .border_style(Style::default().fg(Color::Rgb(45, 62, 80))),
     );
     f.render_widget(list, split[0]);
+    render_hint_bar(f, split[1], state);
 
     let prompt = format!("> {}", state.input);
     let input_w = Paragraph::new(prompt).block(
@@ -299,7 +445,7 @@ fn render_command_bar(f: &mut Frame, area: Rect, state: &mut AppState) {
             .borders(Borders::ALL)
             .border_style(Style::default().fg(Color::LightBlue)),
     );
-    f.render_widget(input_w, split[1]);
+    f.render_widget(input_w, split[2]);
 }
 
 fn centered_rect(percent_x: u16, height: u16, r: Rect) -> Rect {
@@ -313,43 +459,13 @@ fn centered_rect(percent_x: u16, height: u16, r: Rect) -> Rect {
 fn render_modal(f: &mut Frame, area: Rect, state: &AppState) {
     match &state.modal {
         ModalState::None => {}
-        ModalState::Help => {
-            let rect = centered_rect(72, 20, area);
-            f.render_widget(Clear, rect);
-            let lines = vec![
-                Line::styled(
-                    "ibx v2 Keybindings",
-                    Style::default()
-                        .fg(Color::Cyan)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Line::raw("  Ctrl+A / F2   Account switcher (instant, zero network)"),
-                Line::raw("  Ctrl+R        Refresh machines, snapshots, and plan usage"),
-                Line::raw("  Ctrl+C        Cancel running command (SIGINT -> SIGKILL 2s)"),
-                Line::raw("  Ctrl+Q        Quit ibx"),
-                Line::raw("  PgUp / PgDn   Scroll output pane"),
-                Line::raw("  y / Ctrl+Y    Copy last output via OSC52"),
-                Line::raw("  ? / F1        Show this help"),
-                Line::raw("  Up / Down     Navigate suggestions"),
-                Line::raw("  Tab           Step into argument mode / complete"),
-                Line::raw("  Enter         Run command"),
-                Line::raw("  Esc           Clear input / close modal"),
-            ];
-            let p = Paragraph::new(Text::from(lines)).block(
-                Block::default()
-                    .title(" Help (Esc/Enter to close) ")
-                    .borders(Borders::ALL)
-                    .border_style(Style::default().fg(Color::Cyan)),
-            );
-            f.render_widget(p, rect);
-        }
         ModalState::AccountSwitcher { selected } => {
-            let rect = centered_rect(70, 18, area);
+            let rect = centered_rect(76, 18, area);
             f.render_widget(Clear, rect);
             let active_id = state.active_account.as_ref().map(|a| a.id.as_str());
             let items: Vec<ListItem> = if state.accounts.is_empty() {
                 vec![ListItem::new(
-                    "No accounts configured. Press Esc and run add-account.",
+                    "No accounts configured. Press Esc and run account add.",
                 )]
             } else {
                 state
@@ -367,16 +483,21 @@ fn render_modal(f: &mut Frame, area: Rect, state: &AppState) {
                         } else {
                             "  "
                         };
+                        let oid = acc.org_id.as_deref().unwrap_or("-");
                         let line = Line::from(vec![
                             Span::styled("● ", Style::default().fg(dot_c)),
                             Span::styled(marker, Style::default().fg(Color::Cyan)),
                             Span::styled(
-                                format!("{:<22} ", acc.name),
+                                format!("{:<18} ", acc.name),
                                 Style::default().add_modifier(Modifier::BOLD),
                             ),
                             Span::styled(
                                 format!("{:<12} ", acc.masked_key),
                                 Style::default().fg(Color::Cyan),
+                            ),
+                            Span::styled(
+                                format!("{:<16} ", oid),
+                                Style::default().fg(Color::Yellow),
                             ),
                             Span::styled(
                                 format!("last: {}", acc.last_used.as_deref().unwrap_or("never")),
@@ -429,9 +550,9 @@ fn render_modal(f: &mut Frame, area: Rect, state: &AppState) {
                 ),
                 Line::styled(
                     if *failed_once {
-                        "Tab switch field | Enter retry verify | F5 save anyway | Esc cancel"
+                        "Tab switch field | Enter retry | F5 save anyway | Esc cancel"
                     } else {
-                        "Tab switch field | Enter verify via whoami & save | Esc cancel"
+                        "Tab switch field | Enter verify + fetch org_id & usage | Esc cancel"
                     },
                     Style::default().fg(Color::DarkGray),
                 ),
@@ -445,6 +566,45 @@ fn render_modal(f: &mut Frame, area: Rect, state: &AppState) {
                 )
                 .wrap(Wrap { trim: false });
             f.render_widget(p, rect);
+        }
+        ModalState::PickOrg {
+            name,
+            orgs,
+            selected,
+            ..
+        } => {
+            let rect = centered_rect(72, 16, area);
+            f.render_widget(Clear, rect);
+            let items: Vec<ListItem> = orgs
+                .iter()
+                .enumerate()
+                .map(|(i, o)| {
+                    let pin = if o.pinned { "[PINNED] " } else { "         " };
+                    let line = Line::from(vec![
+                        Span::styled(
+                            pin,
+                            Style::default()
+                                .fg(Color::Green)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(format!("{} ", o.id), Style::default().fg(Color::Yellow)),
+                        Span::raw(format!("{} ({}, {})", o.name, o.kind, o.tier)),
+                    ]);
+                    let st = if i == *selected {
+                        Style::default().bg(Color::Rgb(36, 52, 74))
+                    } else {
+                        Style::default()
+                    };
+                    ListItem::new(line).style(st)
+                })
+                .collect();
+            let list = List::new(items).block(
+                Block::default()
+                    .title(format!(" Pick Org for {name} (Enter select, Esc cancel) "))
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(Color::Cyan)),
+            );
+            f.render_widget(list, rect);
         }
         ModalState::RotateKey {
             account_idx,
@@ -478,7 +638,7 @@ fn render_modal(f: &mut Frame, area: Rect, state: &AppState) {
                     Style::default().fg(Color::Red),
                 ),
                 Line::styled(
-                    "Tab switch | Enter verify before replacing old key | Esc cancel",
+                    "Tab switch | Enter verify & check org_id before replacing | Esc cancel",
                     Style::default().fg(Color::DarkGray),
                 ),
             ];
@@ -487,6 +647,40 @@ fn render_modal(f: &mut Frame, area: Rect, state: &AppState) {
                     .title(" Rotate API Key ")
                     .borders(Borders::ALL)
                     .border_style(Style::default().fg(Color::Cyan)),
+            );
+            f.render_widget(p, rect);
+        }
+        ModalState::ConfirmRotateOrgMismatch {
+            account_name,
+            old_org_id,
+            new_org,
+            ..
+        } => {
+            let rect = centered_rect(70, 12, area);
+            f.render_widget(Clear, rect);
+            let lines = vec![
+                Line::styled(
+                    format!("WARNING: Org mismatch while rotating '{account_name}'!"),
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Line::raw(format!("  Stored org_id : {old_org_id}")),
+                Line::raw(format!(
+                    "  New key org_id: {} ({}, {})",
+                    new_org.id, new_org.kind, new_org.tier
+                )),
+                Line::raw(""),
+                Line::styled(
+                    "Enter replace key & update org_id | Esc cancel (keeps old key)",
+                    Style::default().fg(Color::DarkGray),
+                ),
+            ];
+            let p = Paragraph::new(Text::from(lines)).block(
+                Block::default()
+                    .title(" Confirm Org Change ")
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(Color::Yellow)),
             );
             f.render_widget(p, rect);
         }
@@ -529,6 +723,44 @@ fn render_modal(f: &mut Frame, area: Rect, state: &AppState) {
                     .title(" Remove Account ")
                     .borders(Borders::ALL)
                     .border_style(Style::default().fg(Color::Red)),
+            );
+            f.render_widget(p, rect);
+        }
+        ModalState::AccountOrg {
+            account_idx,
+            status,
+        } => {
+            let rect = centered_rect(72, 13, area);
+            f.render_widget(Clear, rect);
+            let acc = state.accounts.get(*account_idx);
+            let lines = if let Some(a) = acc {
+                let oid = a.org_id.as_deref().unwrap_or("<not stored>");
+                vec![
+                    Line::raw(format!("Account (Up/Down): {} ({})", a.name, a.masked_key)),
+                    Line::styled(
+                        format!("Stored org_id: {oid}"),
+                        Style::default()
+                            .fg(Color::Yellow)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Line::raw(""),
+                    Line::styled(
+                        status.clone().unwrap_or_default(),
+                        Style::default().fg(Color::Green),
+                    ),
+                    Line::styled(
+                        "Enter/C copy org_id & print Worker cmd | R refresh from API | Esc close",
+                        Style::default().fg(Color::DarkGray),
+                    ),
+                ]
+            } else {
+                vec![Line::raw("No accounts.")]
+            };
+            let p = Paragraph::new(Text::from(lines)).block(
+                Block::default()
+                    .title(" Account Org ID ")
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(Color::Cyan)),
             );
             f.render_widget(p, rect);
         }

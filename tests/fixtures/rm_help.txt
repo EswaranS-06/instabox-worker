@@ -1,0 +1,19 @@
+Usage: instabox rm <id-or-name> [flags]
+
+Delete a sandbox and its files (delete works too). Asks first; --yes skips it.
+
+Flags:
+  --cancel        cancel the stop or delete scheduled for the end of a macOS sandbox's Mac lease minimum, and do nothing else
+  --json          print the result as JSON: {"id", "name", "deleted"} (with --no-wait: the operation)
+  --no-wait       return once the operation is accepted
+  --now           a macOS sandbox inside its Mac lease's 24-hour minimum: delete it now (the minimum is still billed) instead of at the minimum's end
+  --output json   json (same as --json; -o and --format work too) or table (no JSON, even when piped)
+  --yes           do not ask for confirmation (-y and --force work too)
+
+Environment:
+  INSTABOX_API_KEY   an API key (ibk_...) to use instead of the signed-in account
+  INSTABOX_API_URL   the API server (or INSTABOX_SERVER; default https://api.instabox.sh)
+
+Examples:
+  instabox rm dev
+  instabox rm dev --yes

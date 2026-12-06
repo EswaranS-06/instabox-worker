@@ -172,6 +172,77 @@ pub async fn fetch_usage_json(api_key: &str) -> Result<PlanUsage> {
     Ok(parse_plan_usage(&val))
 }
 
+/// Fetch `instabox webhooks ls --json` (background discovery, quiet).
+pub async fn fetch_webhooks_json(api_key: &str) -> Result<Vec<Value>> {
+    let args = vec![
+        "webhooks".to_string(),
+        "ls".to_string(),
+        "--json".to_string(),
+    ];
+    let out = tokio::time::timeout(
+        Duration::from_secs(12),
+        build_instabox_command(&args, Some(api_key), true)
+            .stdin(Stdio::null())
+            .output(),
+    )
+    .await
+    .map_err(|_| anyhow!("instabox webhooks ls timed out"))??;
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if !out.status.success() {
+        return Err(anyhow!(extract_cli_error(&stdout, &stderr, &[api_key])));
+    }
+    let val: Value = serde_json::from_str(&stdout)?;
+    Ok(extract_array(&val, &["webhooks", "endpoints"]))
+}
+
+/// Fetch `instabox templates --json` (background discovery, quiet).
+pub async fn fetch_templates_json(api_key: &str) -> Result<Vec<Value>> {
+    let args = vec!["templates".to_string(), "--json".to_string()];
+    let out = tokio::time::timeout(
+        Duration::from_secs(12),
+        build_instabox_command(&args, Some(api_key), true)
+            .stdin(Stdio::null())
+            .output(),
+    )
+    .await
+    .map_err(|_| anyhow!("instabox templates timed out"))??;
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if !out.status.success() {
+        return Err(anyhow!(extract_cli_error(&stdout, &stderr, &[api_key])));
+    }
+    let val: Value = serde_json::from_str(&stdout)?;
+    Ok(extract_array(&val, &["templates"]))
+}
+
+/// Fetch `instabox secrets ls --json` (background discovery, quiet).
+pub async fn fetch_secrets_json(api_key: &str) -> Result<Vec<Value>> {
+    let args = vec![
+        "secrets".to_string(),
+        "ls".to_string(),
+        "--json".to_string(),
+    ];
+    let out = tokio::time::timeout(
+        Duration::from_secs(12),
+        build_instabox_command(&args, Some(api_key), true)
+            .stdin(Stdio::null())
+            .output(),
+    )
+    .await
+    .map_err(|_| anyhow!("instabox secrets ls timed out"))??;
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if !out.status.success() {
+        return Err(anyhow!(extract_cli_error(&stdout, &stderr, &[api_key])));
+    }
+    let val: Value = serde_json::from_str(&stdout)?;
+    Ok(extract_array(&val, &["secrets"]))
+}
+
 pub fn parse_plan_usage(val: &Value) -> PlanUsage {
     let machines_used = val.get("machines").and_then(Value::as_i64).unwrap_or(0);
     let snapshots_used = val.get("snapshots").and_then(Value::as_i64).unwrap_or(0);
@@ -424,7 +495,7 @@ fn str_field(obj: &Value, key: &str) -> String {
     }
 }
 
-fn format_table(headers: &[&str], rows: &[Vec<String>]) -> Vec<String> {
+pub fn format_table(headers: &[&str], rows: &[Vec<String>]) -> Vec<String> {
     if rows.is_empty() {
         return vec!["(none)".to_string()];
     }

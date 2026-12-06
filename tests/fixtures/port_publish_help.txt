@@ -1,0 +1,22 @@
+Usage: instabox port publish <sandbox> <port> [flags]
+
+Publish a port until you unpublish it; publishing it again keeps its URL. The URL answers only
+while the sandbox runs.
+
+Flags:
+  --json           print JSON
+  --name string    name shown on the dashboard (default: Port N)
+  --output json    json (same as --json; -o and --format work too) or table (no JSON, even when piped)
+  --private        only the printed link (its _token) reaches the URL; a new port is public otherwise
+  --public         make a private port public again: anyone with the URL reaches it
+  --rotate-token   give a private port a new token and link (with --private); the old one stops working
+  --tcp            publish a raw TCP service behind TLS (Postgres, Redis, ...) instead of an HTTPS URL
+
+Environment:
+  INSTABOX_API_KEY   an API key (ibk_...) to use instead of the signed-in account
+  INSTABOX_API_URL   the API server (or INSTABOX_SERVER; default https://api.instabox.sh)
+
+Examples:
+  instabox port publish dev 3000
+  instabox port publish dev 8080 --name api --json
+  instabox port publish db 5432 --tcp

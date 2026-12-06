@@ -480,6 +480,20 @@ impl Vault {
         self.save_data(data)
     }
 
+    pub fn set_org_id(&mut self, account_id: &str, org_id: &str) -> Result<AccountSummary> {
+        let cleaned = Self::validate_org_id(org_id)?;
+        let mut data = self.ensure_loaded()?.clone();
+        let rec = data
+            .accounts
+            .iter_mut()
+            .find(|a| a.id == account_id)
+            .ok_or_else(|| anyhow!("Unknown account id: {account_id}"))?;
+        rec.org_id = Some(cleaned);
+        let cloned = rec.clone();
+        self.save_data(data)?;
+        Ok(self.summary(&cloned))
+    }
+
     pub fn get_key(&mut self, account_id: &str) -> Result<Zeroizing<String>> {
         self.ensure_loaded()?;
         let token = self
