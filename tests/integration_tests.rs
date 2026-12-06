@@ -3,8 +3,9 @@ use std::fs::{self, Permissions};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::OnceLock;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
+use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::backend::TestBackend;
 use ratatui::Terminal;
@@ -14,11 +15,11 @@ use tokio::sync::Mutex;
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-use ibx::app::{AppState, ModalState};
+use ibx::app::{AppEvent, AppState, ModalState};
 use ibx::catalog::{
-    build_catalog_command, build_catalog_command_with_parent, builtin_commands, discover_catalog,
-    parse_help_text, save_cached_catalog, ArgKind, CachedCatalog, CatalogCommand, CommandCategory,
-    CATALOG_SCHEMA_VERSION,
+    build_catalog_command, build_catalog_command_with_parent, builtin_commands, classify_slot,
+    discover_catalog, parse_help_text, save_cached_catalog, ArgKind, CachedCatalog, CatalogCommand,
+    CommandCategory, CATALOG_SCHEMA_VERSION,
 };
 use ibx::fuzzy::{filter_commands, make_matcher, HistoryStore};
 use ibx::orgs::{
@@ -782,6 +783,8 @@ case "$cmd" in
       exit 3
     elif [[ "${{INSTABOX_API_KEY:-}}" == *org2* ]]; then
       echo '{{"userId":42,"login":"eswaran","org":{{"id":"org_other2","name":"WS2","tier":"pro","kind":"workspace"}}}}'
+    elif [[ "${{INSTABOX_API_KEY:-}}" == *multi* ]]; then
+      echo '{{"userId":42,"login":"eswaran","orgId":"org_ws2"}}'
     else
       echo '{{"userId":42,"login":"eswaran","org":{{"id":"org_1","name":"E27","tier":"free","kind":"personal"}}}}'
     fi
@@ -978,4 +981,738 @@ fn json_tables_and_plan_usage_format() {
     let mut m = BTreeMap::new();
     m.insert("k", "ibk_abcdef123456");
     assert!(!redact(&format!("{m:?}")).contains("ibk_abcdef123456"));
+}
+
+fn render_screen(terminal: &mut Terminal<TestBackend>, app: &mut AppState) -> String {
+    terminal.draw(|f| ui::render(f, app)).unwrap();
+    let buf = terminal.backend().buffer();
+    let mut out = String::new();
+    for y in 0..buf.area.height {
+        for x in 0..buf.area.width {
+            out.push_str(buf[(x, y)].symbol());
+        }
+        out.push('\n');
+    }
+    out
+}
+
+#[tokio::test]
+async fn orgs_retries_fallbacks_and_edge_cases() {
+    let server = MockServer::start().await;
+    let client = build_http_client().unwrap();
+    let fake_key = "ibk_retry_secret_7777";
+
+    // 1) 429 twice -> stops after 1 retry, returns 429 error, never leaks key
+    Mock::given(method("GET"))
+        .and(path("/v1/orgs"))
+        .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "0"))
+        .up_to_n_times(2)
+        .mount(&server)
+        .await;
+    let err_429 = fetch_orgs_http(&server.uri(), fake_key, &client, 0)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err_429.contains("429"));
+    assert!(!err_429.contains(fake_key));
+
+    // 2) 500 then 200 OK -> retries once on 5xx and succeeds
+    Mock::given(method("GET"))
+        .and(path("/v1/orgs"))
+        .respond_with(ResponseTemplate::new(500).set_body_string(format!("err {fake_key}")))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/orgs"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "orgs": [{"id": "org_5xx_ok", "name": "Recovered", "tier": "free", "kind": "personal", "personal": true}]
+        })))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    let ok_5xx = fetch_orgs_http(&server.uri(), fake_key, &client, 0)
+        .await
+        .unwrap();
+    assert_eq!(ok_5xx[0].id, "org_5xx_ok");
+
+    // 3) 401 rejected + whoami --json available -> falls back cleanly, states source, scrubs key
+    Mock::given(method("GET"))
+        .and(path("/v1/orgs"))
+        .respond_with(ResponseTemplate::new(401).set_body_string(format!("denied {fake_key}")))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    let whoami_fallback = json!({"userId": 9, "orgId": "org_ws_fb"});
+    let res_401 =
+        resolve_org_with_fallback(&server.uri(), fake_key, Some(&whoami_fallback), &client, 0)
+            .await
+            .unwrap();
+    assert_eq!(res_401.source, OrgLookupSource::WhoamiFallback);
+    assert_eq!(res_401.orgs[0].id, "org_ws_fb");
+    assert_eq!(res_401.orgs[0].kind, "workspace");
+    assert!(!res_401
+        .fallback_reason
+        .as_deref()
+        .unwrap_or("")
+        .contains(fake_key));
+
+    // 4) Empty /v1/orgs with whoami = None -> clean error without key
+    Mock::given(method("GET"))
+        .and(path("/v1/orgs"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"orgs": []})))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    let empty_err = resolve_org_with_fallback(&server.uri(), fake_key, None, &client, 0)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(empty_err.contains("no orgs"));
+    assert!(!empty_err.contains(fake_key));
+
+    // 5) Empty /v1/orgs with whoami lacking org/orgId -> clean error without key
+    Mock::given(method("GET"))
+        .and(path("/v1/orgs"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"orgs": []})))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    let whoami_no_org = json!({"userId": 9, "login": "nobody"});
+    let empty_err2 =
+        resolve_org_with_fallback(&server.uri(), fake_key, Some(&whoami_no_org), &client, 0)
+            .await
+            .unwrap_err()
+            .to_string();
+    assert!(empty_err2.contains("no orgs"));
+    assert!(!empty_err2.contains(fake_key));
+}
+
+#[test]
+fn catalog_all_14_arg_kinds_and_required_ordering() {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let create_cmd = build_catalog_command(
+        vec!["create".into()],
+        Vec::new(),
+        &fs::read_to_string(fixtures.join("create_help.txt")).unwrap(),
+        &[],
+        None,
+    );
+    let port_pub = build_catalog_command(
+        vec!["port".into(), "publish".into()],
+        Vec::new(),
+        &fs::read_to_string(fixtures.join("port_publish_help.txt")).unwrap(),
+        &[],
+        None,
+    );
+    let cp_cmd = build_catalog_command(
+        vec!["cp".into()],
+        Vec::new(),
+        &fs::read_to_string(fixtures.join("cp_help.txt")).unwrap(),
+        &[],
+        None,
+    );
+    let wh_deliv = build_catalog_command_with_parent(
+        vec!["webhooks".into(), "deliveries".into()],
+        Vec::new(),
+        &fs::read_to_string(fixtures.join("webhooks_deliveries_help.txt")).unwrap(),
+        Some("deliveries ID [--limit N] [--cursor STR] [--json]"),
+        &[],
+        None,
+    );
+    let wh_create = build_catalog_command_with_parent(
+        vec!["webhooks".into(), "create".into()],
+        Vec::new(),
+        &fs::read_to_string(fixtures.join("webhooks_create_help.txt")).unwrap(),
+        Some("create URL [--events E...] [--description D] [--json]"),
+        &[],
+        None,
+    );
+    let snap_rm = build_catalog_command(
+        vec!["snapshot".into(), "rm".into()],
+        Vec::new(),
+        &fs::read_to_string(fixtures.join("snapshot_rm_help.txt")).unwrap(),
+        &[],
+        None,
+    );
+    let sec_set = build_catalog_command(
+        vec!["secrets".into(), "set".into()],
+        Vec::new(),
+        &fs::read_to_string(fixtures.join("secrets_set_help.txt")).unwrap(),
+        &[],
+        None,
+    );
+
+    // Every one of the 14 ArgKind variants classified accurately:
+    // 1. Machine
+    assert_eq!(port_pub.args[0].kind, ArgKind::Machine);
+    // 2. Snapshot
+    assert_eq!(snap_rm.args[0].kind, ArgKind::Snapshot);
+    // 3. Webhook
+    assert_eq!(wh_deliv.args[0].kind, ArgKind::Webhook);
+    // 4. Org
+    assert_eq!(
+        create_cmd
+            .flags
+            .iter()
+            .find(|f| f.name == "--org")
+            .and_then(|f| f.kind.as_ref()),
+        Some(&ArgKind::Org)
+    );
+    // 5. Template
+    assert_eq!(
+        create_cmd
+            .flags
+            .iter()
+            .find(|f| f.name == "--template")
+            .and_then(|f| f.kind.as_ref()),
+        Some(&ArgKind::Template)
+    );
+    // 6. Secret
+    assert_eq!(sec_set.args[0].kind, ArgKind::Secret);
+    // 7. Key
+    assert_eq!(
+        classify_slot("<key-id>", "API key ID", &["keys".into(), "rm".into()]),
+        ArgKind::Key
+    );
+    // 8. Port
+    assert_eq!(port_pub.args[1].kind, ArgKind::Port);
+    // 9. Path
+    assert_eq!(cp_cmd.args[0].kind, ArgKind::Path);
+    // 10. Duration
+    assert_eq!(
+        classify_slot("<duration>", "idle shutdown duration", &["create".into()]),
+        ArgKind::Duration
+    );
+    // 11. Number
+    assert_eq!(
+        wh_deliv
+            .flags
+            .iter()
+            .find(|f| f.name == "--limit")
+            .and_then(|f| f.kind.as_ref()),
+        Some(&ArgKind::Number)
+    );
+    // 12. KeyValue
+    assert_eq!(
+        classify_slot(
+            "VAR=SECRET",
+            "secret pair",
+            &["secrets".into(), "set".into()]
+        ),
+        ArgKind::KeyValue
+    );
+    // 13. Enum
+    assert!(matches!(
+        sec_set
+            .flags
+            .iter()
+            .find(|f| f.name == "--ai")
+            .and_then(|f| f.kind.as_ref()),
+        Some(ArgKind::Enum(v)) if v.len() == 4
+    ));
+    // 14. Text fallback
+    assert_eq!(wh_create.args[0].kind, ArgKind::Text("URL".to_string()));
+
+    // Required slots are ordered before optional slots even if usage lists [OPT] <REQ>
+    let mixed = build_catalog_command(
+        vec!["demo".into()],
+        Vec::new(),
+        "Usage: instabox demo [optional-note] <id-or-name>\n\nFlags:\n  --json   json",
+        &[],
+        None,
+    );
+    assert_eq!(mixed.args.len(), 2);
+    assert!(mixed.args[0].required);
+    assert_eq!(mixed.args[0].name, "<id-or-name>");
+    assert!(!mixed.args[1].required);
+}
+
+#[tokio::test]
+async fn tui_accounts_grouped_aliases_multi_org_pick_rotate_confirm_org_remove_and_ctrl_a() {
+    let _guard = path_lock().lock().await;
+    let tmp = TempDir::new().unwrap();
+    let fake_bin = tmp.path().join("bin");
+    let vdir = tmp.path().join("vault");
+    fs::create_dir_all(&fake_bin).unwrap();
+    fs::create_dir_all(&vdir).unwrap();
+    let log_path = tmp.path().join("cli.log");
+    write_fake_instabox(&fake_bin, &log_path);
+
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    std::env::set_var("PATH", format!("{}:{orig_path}", fake_bin.display()));
+
+    // Pre-seed vault with custom unknown top/account fields to prove preservation on Phase 1b saves
+    let seed_vault = json!({
+        "version": 1,
+        "active_id": null,
+        "custom_top_tag": "keep-phase1b",
+        "accounts": []
+    });
+    fs::write(vdir.join("vault.json"), seed_vault.to_string()).unwrap();
+    fs::set_permissions(vdir.join("vault.json"), Permissions::from_mode(0o600)).unwrap();
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/orgs"))
+        .and(header("X-API-Key", "ibk_multi_key_3333"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "orgs": [
+                {"id": "org_p1", "name": "Personal", "tier": "free", "kind": "personal", "personal": true},
+                {"id": "org_ws2", "name": "TeamWS", "tier": "pro", "kind": "workspace", "personal": false}
+            ]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/orgs"))
+        .and(header("X-API-Key", "ibk_org2_key_4444"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "orgs": [{"id": "org_other2", "name": "WS2", "tier": "pro", "kind": "workspace", "personal": false}]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/orgs"))
+        .and(header("X-API-Key", "ibk_same_org2_5555"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "orgs": [{"id": "org_other2", "name": "WS2", "tier": "pro", "kind": "workspace", "personal": false}]
+        })))
+        .mount(&server)
+        .await;
+
+    let cat = discover_catalog().await.unwrap();
+    save_cached_catalog(&vdir, &cat).unwrap();
+    let mut app = AppState::new(vdir.clone());
+    app.api_base_url = server.uri();
+    app.max_retry_wait_secs = 0;
+
+    // 1) All 7 grouped commands & old aliases exist in palette
+    for expected in [
+        "account add",
+        "account rotate",
+        "account remove",
+        "account org",
+        "account list",
+        "account switch",
+        "account test",
+    ] {
+        assert!(app.commands.iter().any(|c| c.id == expected));
+    }
+    for alias in [
+        "add-account",
+        "rotate-key",
+        "remove-account",
+        "switch-account",
+    ] {
+        app.input = alias.to_string();
+        app.recompute_palette();
+        assert!(!app.filtered.is_empty(), "alias {alias} missing");
+    }
+
+    // 2) account add with several orgs -> shows PickOrg marking pinned org, stores chosen org_id, OSC52 + Worker line without key
+    app.input = "account add".to_string();
+    app.recompute_palette();
+    app.submit_palette();
+    for ch in "TeamWS".chars() {
+        app.handle_key(key_ev(KeyCode::Char(ch)));
+    }
+    app.handle_key(key_ev(KeyCode::Tab));
+    for ch in "ibk_multi_key_3333".chars() {
+        app.handle_key(key_ev(KeyCode::Char(ch)));
+    }
+    app.handle_key(key_ev(KeyCode::Enter));
+
+    let ev = tokio::time::timeout(Duration::from_secs(3), app.rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    app.handle_app_event(ev);
+    match &app.modal {
+        ModalState::PickOrg { orgs, selected, .. } => {
+            assert_eq!(orgs.len(), 2);
+            assert!(!orgs[0].pinned);
+            assert!(orgs[1].pinned);
+            assert_eq!(*selected, 1); // pinned org is pre-selected
+        }
+        other => panic!("expected PickOrg modal, got {other:?}"),
+    }
+
+    let backend = TestBackend::new(120, 36);
+    let mut terminal = Terminal::new(backend).unwrap();
+    let pick_screen = render_screen(&mut terminal, &mut app);
+    assert!(pick_screen.contains("[PINNED]"));
+    assert!(pick_screen.contains("org_ws2"));
+
+    // Navigate up then back down to pinned org_ws2 (index 1) and confirm
+    app.handle_key(key_ev(KeyCode::Up));
+    app.handle_key(key_ev(KeyCode::Down));
+    app.handle_key(key_ev(KeyCode::Enter));
+    assert_eq!(app.accounts[0].org_id.as_deref(), Some("org_ws2"));
+    assert_eq!(
+        app.active_account.as_ref().map(|a| a.id.as_str()),
+        Some(app.accounts[0].id.as_str())
+    );
+
+    // Check unknown fields preserved in vault.json
+    let raw_v: Value =
+        serde_json::from_str(&fs::read_to_string(vdir.join("vault.json")).unwrap()).unwrap();
+    assert_eq!(raw_v["custom_top_tag"], "keep-phase1b");
+    assert_eq!(raw_v["accounts"][0]["org_id"], "org_ws2");
+
+    // Check OSC52 copied org_ws2 and NEVER the API key, and output has Worker line without key
+    let mut osc_payloads = Vec::new();
+    while let Ok(ev_o) = app.rx.try_recv() {
+        if let AppEvent::Osc52Copy(seq) = ev_o {
+            osc_payloads.push(seq);
+        }
+    }
+    let expected_b64 = B64.encode(b"org_ws2");
+    assert!(osc_payloads.iter().any(|s| s.contains(&expected_b64)));
+    for s in &osc_payloads {
+        assert!(!s.contains("ibk_multi_key_3333"));
+    }
+    let out = app.output.iter().cloned().collect::<Vec<_>>().join("\n");
+    assert!(out.contains("Key OK · org org_ws2 (workspace) · pro · machines 1/1, snapshots 3/5"));
+    assert!(out.contains("ORG_ID=org_ws2 LABEL=TEAMWS node scripts/add-account.mjs"));
+    assert!(!out.contains("ibk_multi_key_3333"));
+
+    // 3) Ctrl+A dropdown renders org_id
+    app.handle_key(ctrl_ev('a'));
+    let sw_screen = render_screen(&mut terminal, &mut app);
+    assert!(sw_screen.contains("org_ws2"));
+    app.handle_key(key_ev(KeyCode::Esc));
+
+    // 4) account rotate with mismatched org_id -> ConfirmRotateOrgMismatch -> Enter CONFIRMS & updates key + org_id
+    app.input = "account rotate".to_string();
+    app.recompute_palette();
+    app.submit_palette();
+    for ch in "ibk_org2_key_4444".chars() {
+        app.handle_key(key_ev(KeyCode::Char(ch)));
+    }
+    app.handle_key(key_ev(KeyCode::Enter));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !matches!(app.modal, ModalState::ConfirmRotateOrgMismatch { .. }) {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        assert!(!rem.is_zero(), "timed out waiting for mismatch modal");
+        let ev_r = tokio::time::timeout(rem, app.rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        app.handle_app_event(ev_r);
+    }
+    let warn_screen = render_screen(&mut terminal, &mut app);
+    assert!(warn_screen.contains("org_ws2") && warn_screen.contains("org_other2"));
+    app.handle_key(key_ev(KeyCode::Enter));
+    assert_eq!(
+        &*app.vault.get_key(&app.accounts[0].id).unwrap(),
+        "ibk_org2_key_4444"
+    );
+    assert_eq!(app.accounts[0].org_id.as_deref(), Some("org_other2"));
+
+    // 5) account rotate with MATCHING org_id (org_other2 -> org_other2) -> no mismatch modal
+    app.input = "account rotate".to_string();
+    app.recompute_palette();
+    app.submit_palette();
+    for ch in "ibk_same_org2_5555".chars() {
+        app.handle_key(key_ev(KeyCode::Char(ch)));
+    }
+    app.handle_key(key_ev(KeyCode::Enter));
+    let ev_same = tokio::time::timeout(Duration::from_secs(3), app.rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    app.handle_app_event(ev_same);
+    assert!(matches!(app.modal, ModalState::None));
+    assert_eq!(
+        &*app.vault.get_key(&app.accounts[0].id).unwrap(),
+        "ibk_same_org2_5555"
+    );
+
+    // 6) account org copies stored org_id & R refreshes
+    app.input = "account org".to_string();
+    app.recompute_palette();
+    app.submit_palette();
+    assert!(matches!(app.modal, ModalState::AccountOrg { .. }));
+    app.handle_key(key_ev(KeyCode::Char('r')));
+    let ev_org = tokio::time::timeout(Duration::from_secs(3), app.rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    app.handle_app_event(ev_org);
+    app.handle_key(key_ev(KeyCode::Esc));
+
+    // 7) account test verifies key via CLI whoami
+    app.input = "account test".to_string();
+    app.recompute_palette();
+    app.submit_palette();
+    let ev_test = tokio::time::timeout(Duration::from_secs(3), app.rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    app.handle_app_event(ev_test);
+    assert!(app.output.iter().any(|l| l.contains("whoami OK")));
+
+    // 8) account remove: wrong name refused, exact name removes
+    app.input = "account remove".to_string();
+    app.recompute_palette();
+    app.submit_palette();
+    for ch in "WrongName".chars() {
+        app.handle_key(key_ev(KeyCode::Char(ch)));
+    }
+    app.handle_key(key_ev(KeyCode::Enter));
+    assert_eq!(app.accounts.len(), 1);
+    for _ in 0..9 {
+        app.handle_key(key_ev(KeyCode::Backspace));
+    }
+    for ch in "TeamWS".chars() {
+        app.handle_key(key_ev(KeyCode::Char(ch)));
+    }
+    app.handle_key(key_ev(KeyCode::Enter));
+    assert!(app.accounts.is_empty());
+
+    std::env::set_var("PATH", orig_path);
+}
+
+#[tokio::test]
+async fn tui_guidance_synopsis_flags_tab_wizard_path_cache_and_help() {
+    let tmp = TempDir::new().unwrap();
+    let vdir = tmp.path().join("vault");
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let wh_help = fs::read_to_string(fixtures.join("webhooks_help.txt")).unwrap();
+    let parsed_wh = parse_help_text(&wh_help, &["webhooks".into()]);
+
+    let mut cmds = builtin_commands();
+    cmds.push(build_catalog_command_with_parent(
+        vec!["webhooks".into(), "deliveries".into()],
+        Vec::new(),
+        &fs::read_to_string(fixtures.join("webhooks_deliveries_help.txt")).unwrap(),
+        parsed_wh
+            .subcommands
+            .get("deliveries")
+            .map(|(s, _)| s.as_str()),
+        &[],
+        None,
+    ));
+    cmds.push(build_catalog_command(
+        vec!["port".into(), "publish".into()],
+        Vec::new(),
+        &fs::read_to_string(fixtures.join("port_publish_help.txt")).unwrap(),
+        &[],
+        None,
+    ));
+    cmds.push(build_catalog_command(
+        vec!["create".into()],
+        Vec::new(),
+        &fs::read_to_string(fixtures.join("create_help.txt")).unwrap(),
+        &[],
+        None,
+    ));
+    cmds.push(build_catalog_command(
+        vec!["secrets".into(), "set".into()],
+        Vec::new(),
+        &fs::read_to_string(fixtures.join("secrets_set_help.txt")).unwrap(),
+        &[],
+        None,
+    ));
+
+    save_cached_catalog(
+        &vdir,
+        &CachedCatalog {
+            schema_version: CATALOG_SCHEMA_VERSION,
+            cli_version: "instabox 0.8.499".to_string(),
+            commands: cmds,
+        },
+    )
+    .unwrap();
+
+    let mut app = AppState::new(vdir.clone());
+    let backend = TestBackend::new(120, 36);
+    let mut terminal = Terminal::new(backend).unwrap();
+
+    // 1) Palette suggestion list shows synopsis + hint bar shows Example line
+    app.input = "create".to_string();
+    app.recompute_palette();
+    let create_screen = render_screen(&mut terminal, &mut app);
+    assert!(create_screen.contains("Example:"));
+    assert!(create_screen.contains("instabox create"));
+
+    // 2) `?` on empty palette input opens & closes `--help` side panel without running anything
+    app.input.clear();
+    app.recompute_palette();
+    app.handle_key(key_ev(KeyCode::Char('?')));
+    assert!(app.show_help_panel);
+    app.handle_key(key_ev(KeyCode::Char('?')));
+    assert!(!app.show_help_panel);
+
+    // 3) 10s provider cache freshness & stale refresh
+    app.vault
+        .add("BoxA", "ibk_cache_test_1111", Some("org_c1"), true, None)
+        .unwrap();
+    app.reload_accounts();
+    app.loading_webhooks = false;
+    app.webhooks_fetched_at = Some(Instant::now());
+    app.ensure_provider_loaded(&ArgKind::Webhook, false);
+    assert!(!app.loading_webhooks); // cache hit (<10s) did not re-fetch
+
+    if let Some(stale_t) = Instant::now().checked_sub(Duration::from_secs(11)) {
+        app.webhooks_fetched_at = Some(stale_t);
+        app.ensure_provider_loaded(&ArgKind::Webhook, false);
+        assert!(app.loading_webhooks); // stale (>10s) triggers refresh
+        app.loading_webhooks = false;
+    }
+
+    // 4) Empty messages across providers + Org + Enum + Path completion + fuzzy filter
+    app.machines_fetched_at = Some(Instant::now());
+    app.snapshots_fetched_at = Some(Instant::now());
+    app.templates_fetched_at = Some(Instant::now());
+    app.secrets_fetched_at = Some(Instant::now());
+
+    app.input = "port publish".to_string();
+    app.recompute_palette();
+    app.submit_palette(); // enters Wizard / ArgSession (Step 1/2: Machine)
+    assert!(app.arg_session.is_some());
+    assert_eq!(app.arg_suggestions(), vec!["no machines yet".to_string()]);
+
+    // Enter on empty required slot refuses and explains missing
+    app.handle_key(key_ev(KeyCode::Enter));
+    assert!(app.arg_session.is_some());
+    assert!(app
+        .status_notice
+        .as_deref()
+        .unwrap_or("")
+        .contains("Missing required"));
+
+    // Unknown machine typed -> Enter refuses with validation error & keeps session open
+    app.cached_machines = vec![
+        "dev-box (m_1, running)".to_string(),
+        "staging (m_2)".to_string(),
+    ];
+    // Fuzzy filter while typing in ArgMode
+    for ch in "dev".chars() {
+        app.handle_key(key_ev(KeyCode::Char(ch)));
+    }
+    assert_eq!(app.arg_suggestions().len(), 1);
+    assert!(app.arg_suggestions()[0].starts_with("dev-box"));
+    for _ in 0..3 {
+        app.handle_key(key_ev(KeyCode::Backspace));
+    }
+    for ch in "ghost".chars() {
+        app.handle_key(key_ev(KeyCode::Char(ch)));
+    }
+    app.handle_key(key_ev(KeyCode::Enter));
+    assert!(app.arg_session.is_some());
+    assert!(app
+        .status_notice
+        .as_deref()
+        .unwrap_or("")
+        .contains("Unknown machine"));
+
+    // Replace with valid machine -> advances to Step 2/2 (Port), hint bar highlights [‹port›]
+    for _ in 0..5 {
+        app.handle_key(key_ev(KeyCode::Backspace));
+    }
+    for ch in "dev-box".chars() {
+        app.handle_key(key_ev(KeyCode::Char(ch)));
+    }
+    app.handle_key(key_ev(KeyCode::Enter));
+    let s2 = app.arg_session.as_ref().unwrap();
+    assert_eq!(s2.step_index, 1);
+    let step2_screen = render_screen(&mut terminal, &mut app);
+    assert!(step2_screen.contains("Step 2/2"));
+    assert!(step2_screen.contains("[‹port›]"));
+
+    // Invalid port -> refused on Enter
+    for ch in "99999".chars() {
+        app.handle_key(key_ev(KeyCode::Char(ch)));
+    }
+    app.handle_key(key_ev(KeyCode::Enter));
+    assert!(app.arg_session.is_some());
+    assert!(app
+        .status_notice
+        .as_deref()
+        .unwrap_or("")
+        .contains("1-65535"));
+    app.handle_key(key_ev(KeyCode::Esc));
+
+    // 5) Flags list after positionals + Tab insert
+    app.input = "webhooks deliveries".to_string();
+    app.recompute_palette();
+    app.submit_palette();
+    app.cached_webhooks = vec!["wh_1 · https://x.test · enabled".to_string()];
+    app.webhooks_fetched_at = Some(Instant::now());
+    // Type `-` to list flags with type/default/description, Tab inserts `--limit` (or first match)
+    app.handle_key(key_ev(KeyCode::Char('-')));
+    app.handle_key(key_ev(KeyCode::Char('-')));
+    app.handle_key(key_ev(KeyCode::Char('l')));
+    let flag_list = app.arg_suggestions();
+    assert!(flag_list
+        .iter()
+        .any(|f| f.contains("--limit") && f.contains("default: 20")));
+    app.handle_key(key_ev(KeyCode::Tab));
+    let s_flag = app.arg_session.as_ref().unwrap();
+    assert_eq!(s_flag.collected_args, vec!["--limit".to_string()]);
+    assert_eq!(
+        s_flag.active_flag.as_ref().map(|f| f.name.as_str()),
+        Some("--limit")
+    );
+    app.handle_key(key_ev(KeyCode::Esc));
+
+    // 6) Filesystem Path completion
+    let probe_dir = tmp.path().join("fsprobe");
+    fs::create_dir_all(&probe_dir).unwrap();
+    fs::write(probe_dir.join("alpha.txt"), "hi").unwrap();
+    fs::write(probe_dir.join("beta.txt"), "hi").unwrap();
+    assert!(app.validate_slot_value(&ArgKind::Number, "42").is_ok());
+    app.cached_snapshots = vec!["snap-1 · ready".to_string()];
+    assert!(app
+        .validate_slot_value(&ArgKind::Snapshot, "missing-snap")
+        .is_err());
+    assert!(app
+        .validate_slot_value(&ArgKind::Snapshot, "snap-1")
+        .is_ok());
+    assert!(app
+        .validate_slot_value(&ArgKind::Webhook, "wh_missing")
+        .is_err());
+    assert!(app.validate_slot_value(&ArgKind::Webhook, "wh_1").is_ok());
+    assert!(app
+        .validate_slot_value(&ArgKind::Enum(vec!["a".into(), "b".into()]), "c")
+        .is_err());
+    assert!(app.validate_slot_value(&ArgKind::Org, "org_c1").is_ok());
+
+    let path_items = ibx::catalog::ArgKind::Path;
+    // Trigger path completion by entering a synthetic Path-arg command
+    app.commands.push(CatalogCommand {
+        id: "pathprobe".to_string(),
+        path: vec!["pathprobe".to_string()],
+        aliases: Vec::new(),
+        synopsis: "pathprobe <FILE>".to_string(),
+        description: "test".to_string(),
+        examples: Vec::new(),
+        raw_help: String::new(),
+        category: CommandCategory::InstaBoxCli,
+        keybinding: String::new(),
+        args: vec![ibx::catalog::ArgSpec {
+            name: "<FILE>".to_string(),
+            kind: path_items,
+            required: true,
+            default_value: None,
+            description: "file path".to_string(),
+        }],
+        flags: Vec::new(),
+        supports_json: false,
+        supports_yes: false,
+        interactive: false,
+        destructive: false,
+        requires_signin: false,
+    });
+    app.input = "pathprobe".to_string();
+    app.recompute_palette();
+    app.submit_palette();
+    let prefix = format!("{}/", probe_dir.display());
+    for ch in prefix.chars() {
+        app.handle_key(key_ev(KeyCode::Char(ch)));
+    }
+    let path_sugs = app.arg_suggestions();
+    assert!(path_sugs.iter().any(|p| p.ends_with("alpha.txt")));
 }
