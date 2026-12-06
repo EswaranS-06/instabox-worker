@@ -17,6 +17,8 @@ const {
   resetAccountsCache,
   authorize,
   buildView,
+  statusBlocks,
+  sshItem,
   renderContainer,
   renderClassic,
   resultView,
@@ -399,18 +401,31 @@ test("Part 2: upsertMachineOnWebhook, getNotes, buildView Purpose field", async 
     createdAt: "2026-12-06T08:00:00Z",
     data: { state: "running", sandbox: { id: "sbx_1234", name: "dev-box" } },
   };
-  const viewWithNote = buildView(ev, {}, accounts, notesMap.sbx_1234);
+  const viewWithNote = buildView(ev, {}, accounts, { ...notesMap.sbx_1234, notes: "SSH on port 22" });
   const purposeField = viewWithNote.body[0].fields.find((f) => f.text.startsWith("*Purpose*"));
-  assert.ok(purposeField);
+  const projectField = viewWithNote.body[0].fields.find((f) => f.text.startsWith("*Project*"));
+  const notesField = viewWithNote.body[0].fields.find((f) => f.text.startsWith("*Notes*"));
+  assert.ok(purposeField && projectField && notesField);
   assert.match(purposeField.text, /SecondBrain &lt;prod&gt; &amp; DB/);
+  assert.match(projectField.text, /secondbrain/);
+  assert.match(notesField.text, /SSH on port 22/);
 
   const viewNoNote = buildView(ev, {}, accounts, null);
   const emptyPurposeField = viewNoNote.body[0].fields.find((f) => f.text.startsWith("*Purpose*"));
-  assert.match(emptyPurposeField.text, /not set/);
+  assert.match(emptyPurposeField.text, /_No purpose set - use \/note_/);
+
+  const stBlocks = statusBlocks("E27", { id: "sbx_1", name: "dev-box", state: "running", project: "sb", purpose: "API" });
+  assert.equal(stBlocks[0].fields[0].text, "*Project*\nsb");
+  assert.equal(stBlocks[0].fields[1].text, "*Purpose*\nAPI");
+  const stEmpty = statusBlocks("E27", { id: "sbx_1", name: "dev-box", state: "stopped" });
+  assert.match(stEmpty[0].fields[1].text, /_No purpose set - use \/note_/);
+
+  const sshBlock = sshItem("E27", "dev-box", "ssh user@1.2.3.4", "2026-12-06T09:00:00Z", "running");
+  assert.match(sshBlock.fields[0].text, /Use this command to connect to the machine/);
 });
 
 test("Part 2: handleNoteCommand unknown label & upsert, handleMachinesCommand output limits", async () => {
-  const manyRows = Array.from({ length: 25 }, (_, i) => ({
+  const manyRows = Array.from({ length: 20 }, (_, i) => ({
     machine_id: `sbx_${i}`,
     org_id: "org_test1",
     name: `box-${i}`,
@@ -450,16 +465,26 @@ test("Part 2: handleNoteCommand unknown label & upsert, handleMachinesCommand ou
     { DB: fakeDb },
     accountsData
   );
-  assert.match(okRes.text, /Saved note for \*E27\*/);
+  assert.equal(okRes.text, "Machine note saved");
+  assert.ok(Array.isArray(okRes.blocks) && okRes.blocks.length === 2);
+  assert.match(okRes.blocks[1].fields[0].text, /E27/);
+  assert.match(okRes.blocks[1].fields[2].text, /secondbrain/);
+  assert.match(okRes.blocks[1].fields[3].text, /Postgres host/);
   assert.ok(upsertedArgs);
   assert.equal(upsertedArgs[3], "Postgres host");
   assert.equal(upsertedArgs[4], "secondbrain");
 
   const machinesRes = await handleMachinesCommand({ DB: fakeDb }, accountsData);
-  assert.equal(machinesRes.blocks.length, 20);
-  assert.match(machinesRes.blocks[0].text.text, /no purpose/);
+  // 20 rows -> 3 pages (8+8+4): 3 page headers + 20 machine sections + 1 context footer = 24 blocks
+  assert.equal(machinesRes.blocks.length, 24);
+  assert.ok(machinesRes.blocks.length <= 50);
+  assert.match(machinesRes.blocks[0].text.text, /Page 1\/3/);
+  assert.match(machinesRes.blocks[1].text.text, /_No purpose set - use \/note_/);
+  assert.match(machinesRes.blocks[1].text.text, /No purpose/);
+  assert.match(machinesRes.blocks[1].text.text, /Not started in 30 days/);
+  assert.match(machinesRes.blocks[23].elements[0].text, /Showing 20 tracked machines · 3 pages/);
   for (const b of machinesRes.blocks) {
-    assert.ok(b.text.text.length <= 3000);
+    if (b.text) assert.ok(b.text.text.length <= 3000);
   }
 });
 

@@ -547,21 +547,35 @@ function buildView(ev, env, accounts, machineRow = null) {
     fields.push(field("When", whenText(ev.createdAt)));
     body.push({ type: "section", fields });
     if (obj.description) {
-      body.push({ type: "section", text: { type: "mrkdwn", text: `*Description*\n${esc(obj.description)}` } });
+      body.push({
+        type: "section",
+        text: { type: "mrkdwn", text: `*Description*\n${cut(esc(obj.description), MAX_TEXT)}` },
+      });
     }
   } else {
     subtitleParts.push(String(name));
     if (d.state) subtitleParts.push(statePlain(d));
+
+    const purpose = String(machineRow?.purpose ?? "").trim();
+    const project = String(machineRow?.project ?? "").trim();
+    const notes = String(machineRow?.notes ?? "").trim();
+
     fields.push(field("Sandbox", `\`${safeCode(name)}\``));
     fields.push(field("State", stateText(d)));
     if (d.reason) fields.push(field("Why", esc(REASONS[d.reason] ?? d.reason)));
     fields.push(field("When", whenText(ev.createdAt)));
-    fields.push(field("Purpose", machineRow?.purpose ? esc(machineRow.purpose) : "not set"));
+    fields.push(field("Project", project ? cut(esc(project), 1900) : "-"));
+    fields.push(field("Purpose", purpose ? cut(esc(purpose), 1900) : "_No purpose set - use /note_"));
+    if (notes) fields.push(field("Notes", cut(esc(notes), 1900)));
+
     body.push({ type: "section", fields });
     if (obj.metadata && Object.keys(obj.metadata).length > 0) {
       body.push({
         type: "section",
-        text: { type: "mrkdwn", text: cut(`*Metadata*\n\`\`\`${safeCode(JSON.stringify(obj.metadata))}\`\`\``, MAX_TEXT) },
+        text: {
+          type: "mrkdwn",
+          text: cut(`*Metadata*\n\`\`\`${safeCode(JSON.stringify(obj.metadata))}\`\`\``, MAX_TEXT),
+        },
       });
     }
   }
@@ -585,7 +599,7 @@ function buildView(ev, env, accounts, machineRow = null) {
     subtitle: cut(subtitleParts.join("  ·  "), MAX_TITLE),
     icon: meta.icon,
     collapsed: meta.collapsed,
-    body,
+    body: body.slice(0, MAX_CARD_CHILDREN),
     footer: buildFooter(ev, type, isSnapshot, obj),
     fallback:
       `${meta.title}: ${isTest ? "test" : name} [${account}]` + (d.state ? ` (${statePlain(d)})` : ""),
@@ -774,13 +788,29 @@ function separate(items) {
 /** one machine's SSH command: name and command full width, details in two columns
  * @param {string} label @param {string} name @param {string} command @param {string|undefined} expiresAt @param {string|undefined} state */
 function sshItem(label, name, command, expiresAt, state) {
-  const fields = [];
+  /** @type {any[]} */
+  const fields = [
+    field("Purpose", "Use this command to connect to the machine"),
+  ];
+
   if (expiresAt) fields.push(field("Valid until", whenText(expiresAt)));
-  if (state) fields.push(field("Machine", state === "running" ? "running" : `${esc(state)}: start it first`));
+  if (state) {
+    fields.push(field("Machine", state === "running" ? "running" : `${esc(state)}: start it first`));
+  }
+
   return {
     type: "section",
-    text: { type: "mrkdwn", text: cut(`*${esc(label)}*  ·  \`${safeCode(name)}\`\n\`\`\`${safeCode(command)}\`\`\``, MAX_TEXT) },
-    ...(fields.length ? { fields } : {}),
+    text: {
+      type: "mrkdwn",
+      text: cut(
+        `*${esc(label)}*  ·  \`${safeCode(name)}\`\n\`\`\`${safeCode(command)}\`\`\``,
+        MAX_TEXT,
+      ),
+    },
+    fields: fields.slice(0, 10).map((f) => ({
+      ...f,
+      text: cut(f.text, 2000),
+    })),
   };
 }
 
@@ -1128,28 +1158,61 @@ function durationText(minutes) {
  * @param {string} account @param {any} m  machine object from the API */
 function statusBlocks(account, m) {
   const state = String(m.state ?? "unknown");
-  const desired = m.desiredState && m.desiredState !== m.state ? ` → ${esc(m.desiredState)}` : "";
+  const desired = m.desiredState && m.desiredState !== m.state
+    ? ` → ${esc(m.desiredState)}`
+    : "";
+
   const startedMs = m.runStartedAt ? Date.parse(m.runStartedAt) : NaN;
-  const running = state === "running" && !Number.isNaN(startedMs) ? Math.max(0, Math.floor((Date.now() - startedMs) / 60000)) : null;
+  const running = state === "running" && !Number.isNaN(startedMs)
+    ? Math.max(0, Math.floor((Date.now() - startedMs) / 6e4))
+    : null;
 
   let maxRunLeft = "-";
   if (typeof m.maxRunMinutes === "number" && m.maxRunMinutes > 0) {
-    maxRunLeft = running === null ? `limit ${durationText(m.maxRunMinutes)}` : durationText(Math.max(0, m.maxRunMinutes - running));
+    maxRunLeft = running === null
+      ? `limit ${durationText(m.maxRunMinutes)}`
+      : durationText(Math.max(0, m.maxRunMinutes - running));
   } else if (m.maxRunMinutes === -1) {
     maxRunLeft = "unlimited";
   }
-  const autoPause = typeof m.autoSuspendAfterSeconds === "number" ? `${Math.round(m.autoSuspendAfterSeconds / 60)} min idle` : "off";
 
+  const autoPause = typeof m.autoSuspendAfterSeconds === "number"
+    ? `${Math.round(m.autoSuspendAfterSeconds / 60)} min idle`
+    : "off";
+
+  const purpose = String(m.purpose ?? "").trim();
+  const project = String(m.project ?? "").trim();
+
+  /** @type {any[]} */
   const fields = [
+    field("Project", project ? cut(esc(project), 1900) : "-"),
+    field("Purpose", purpose ? cut(esc(purpose), 1900) : "_No purpose set - use /note_"),
     field("State", `*${esc(state)}*${desired}`),
     field("Running for", running === null ? "-" : durationText(running)),
     field("Max-run left", maxRunLeft),
     field("Auto-pause", autoPause),
   ];
+
   const cooldownMs = m.cooldownUntil ? Date.parse(m.cooldownUntil) : NaN;
-  if (!Number.isNaN(cooldownMs) && cooldownMs > Date.now()) fields.push(field("Cooldown until", whenText(m.cooldownUntil)));
-  if (m.lastError) fields.push(field("Last error", `\`${cut(safeCode(asText(m.lastError)), 150)}\``));
-  return [{ type: "section", text: { type: "mrkdwn", text: `*${esc(account)}*  ·  \`${safeCode(m.name ?? m.id)}\`` }, fields }];
+  if (!Number.isNaN(cooldownMs) && cooldownMs > Date.now()) {
+    fields.push(field("Cooldown until", whenText(m.cooldownUntil)));
+  }
+
+  if (m.lastError) {
+    fields.push(field("Last error", `\`${cut(safeCode(asText(m.lastError)), 150)}\``));
+  }
+
+  return [{
+    type: "section",
+    text: {
+      type: "mrkdwn",
+      text: cut(`*${esc(account)}*  ·  \`${safeCode(m.name ?? m.id)}\``, MAX_TEXT),
+    },
+    fields: fields.slice(0, 10).map((f) => ({
+      ...f,
+      text: cut(f.text, 2000),
+    })),
+  }];
 }
 
 /** @param {string} label @returns {string} */
@@ -1726,10 +1789,12 @@ function resolveAccountByLabel(accountsData, input) {
 /**
  * Handles `/note <account> <text>` slash command.
  * @param {URLSearchParams} form @param {Env} env @param {AccountsData} accountsData
- * @returns {Promise<{ response_type: string, text: string }>}
+ * @returns {Promise<{ response_type: string, text: string, blocks?: any[] }>}
  */
 async function handleNoteCommand(form, env, accountsData) {
-  if (!env.DB) return { response_type: "ephemeral", text: "Database (DB) is not configured." };
+  if (!env.DB) {
+    return { response_type: "ephemeral", text: "Database (DB) is not configured." };
+  }
 
   const parsed = parseNoteCommand(form.get("text"));
   if ("error" in parsed) return { response_type: "ephemeral", text: parsed.error };
@@ -1737,15 +1802,20 @@ async function handleNoteCommand(form, env, accountsData) {
   const resolved = resolveAccountByLabel(accountsData, parsed.labelInput);
   if (!resolved.orgId || !resolved.label) {
     const list = resolved.validLabels.length ? resolved.validLabels.join(", ") : "none";
-    return { response_type: "ephemeral", text: `Unknown account "${esc(parsed.labelInput)}". Valid labels: ${esc(list)}.` };
+    return {
+      response_type: "ephemeral",
+      text: `Unknown account "${esc(parsed.labelInput)}". Valid labels: ${esc(list)}.`,
+    };
   }
 
   let machineId = "";
   let machineName = "";
+
   try {
     const { results } = await env.DB.prepare(
       "SELECT machine_id, name FROM machines WHERE org_id = ? ORDER BY last_seen DESC LIMIT 1"
     ).bind(resolved.orgId).all();
+
     if (results?.[0]?.machine_id) {
       machineId = String(results[0].machine_id);
       machineName = String(results[0].name ?? machineId);
@@ -1756,8 +1826,15 @@ async function handleNoteCommand(form, env, accountsData) {
 
   if (!machineId && accountsData.keys[resolved.orgId]) {
     try {
-      const listed = await instabox(env, accountsData.keys[resolved.orgId], "GET", "/v1/machines?limit=20");
+      const listed = await instabox(
+        env,
+        accountsData.keys[resolved.orgId],
+        "GET",
+        "/v1/machines?limit=20"
+      );
+
       const first = Array.isArray(listed.data?.machines) ? listed.data.machines[0] : null;
+
       if (first?.id) {
         machineId = String(first.id);
         machineName = String(first.name ?? machineId);
@@ -1768,11 +1845,15 @@ async function handleNoteCommand(form, env, accountsData) {
   }
 
   if (!machineId) {
-    return { response_type: "ephemeral", text: `No machine found for *${esc(resolved.label)}* yet.` };
+    return {
+      response_type: "ephemeral",
+      text: `No machine found for *${esc(resolved.label)}* yet.`,
+    };
   }
 
   const now = new Date().toISOString();
   const userId = String(form.get("user_id") ?? "slack");
+
   try {
     await env.DB.prepare(
       `INSERT INTO machines (machine_id, org_id, name, purpose, project, first_seen, last_seen, updated_by, updated_at)
@@ -1784,16 +1865,54 @@ async function handleNoteCommand(form, env, accountsData) {
          project = COALESCE(excluded.project, machines.project),
          updated_by = excluded.updated_by,
          updated_at = excluded.updated_at`
-    ).bind(machineId, resolved.orgId, machineName || null, parsed.purpose, parsed.project, now, now, userId, now).run();
+    ).bind(
+      machineId,
+      resolved.orgId,
+      machineName || null,
+      parsed.purpose,
+      parsed.project,
+      now,
+      now,
+      userId,
+      now
+    ).run();
   } catch (err) {
     console.error("save note failed:", String(err));
-    return { response_type: "ephemeral", text: "Failed to save note to D1." };
+    return {
+      response_type: "ephemeral",
+      text: "Failed to save note to D1.",
+    };
   }
 
-  const projPart = parsed.project ? `[${esc(parsed.project)}] ` : "";
+  const projectText = parsed.project ? cut(esc(parsed.project), 1900) : "-";
+  const purposeText = parsed.purpose
+    ? cut(esc(parsed.purpose), 1900)
+    : "_No purpose set - use /note_";
+
   return {
     response_type: "ephemeral",
-    text: `Saved note for *${esc(resolved.label)}* (\`${safeCode(machineName)}\`): ${projPart}${esc(parsed.purpose)}`,
+    text: "Machine note saved",
+    blocks: [
+      {
+        type: "section",
+        text: {
+          type: "mrkdwn",
+          text: ":white_check_mark: *Machine note saved*",
+        },
+      },
+      {
+        type: "section",
+        fields: [
+          field("Account", cut(esc(resolved.label), 1900)),
+          field("Machine", `\`${safeCode(machineName)}\``),
+          field("Project", projectText),
+          field("Purpose", purposeText),
+        ].map((f) => ({
+          ...f,
+          text: cut(f.text, 2000),
+        })),
+      },
+    ],
   };
 }
 
@@ -1803,38 +1922,103 @@ async function handleNoteCommand(form, env, accountsData) {
  * @returns {Promise<{ response_type: string, text: string, blocks?: any[] }>}
  */
 async function handleMachinesCommand(env, accountsData) {
-  if (!env.DB) return { response_type: "ephemeral", text: "Database (DB) is not configured." };
+  if (!env.DB) {
+    return { response_type: "ephemeral", text: "Database (DB) is not configured." };
+  }
 
   /** @type {any[]} */
   let rows = [];
+
   try {
     const { results } = await env.DB.prepare(
       "SELECT machine_id, org_id, name, purpose, project, last_started, last_seen FROM machines ORDER BY last_seen DESC LIMIT 20"
     ).all();
+
     rows = Array.isArray(results) ? results : [];
   } catch (err) {
     console.error("machines list failed:", String(err));
     return { response_type: "ephemeral", text: "Failed to read machines from D1." };
   }
 
-  if (rows.length === 0) return { response_type: "ephemeral", text: "No machines recorded yet." };
+  if (rows.length === 0) {
+    return { response_type: "ephemeral", text: "No machines recorded yet." };
+  }
 
-  const blocks = rows.slice(0, 20).map((row) => {
-    const acct = accountLabel(accountsData.orgNames, row.org_id);
-    const mName = String(row.name ?? row.machine_id);
-    const proj = row.project ? esc(row.project) : "-";
-    const purpose = row.purpose ? esc(row.purpose) : "_no purpose_";
-    const started = row.last_started ? whenText(row.last_started) : "never";
-    return {
+  const PAGE_SIZE = 8;
+  const STALE_AFTER_MS = 30 * 24 * 60 * 60 * 1000;
+  const now = Date.now();
+  /** @type {any[]} */
+  const blocks = [];
+  const pageCount = Math.ceil(rows.length / PAGE_SIZE);
+
+  for (let pageIndex = 0; pageIndex < pageCount; pageIndex++) {
+    const pageRows = rows.slice(pageIndex * PAGE_SIZE, (pageIndex + 1) * PAGE_SIZE);
+
+    blocks.push({
       type: "section",
       text: {
         type: "mrkdwn",
-        text: cut(`*${esc(acct)}* · \`${safeCode(mName)}\`\nProject: ${proj} · Purpose: ${purpose} · Last started: ${started}`, MAX_TEXT),
+        text: `*Tracked Machines · Page ${pageIndex + 1}/${pageCount}*`,
       },
-    };
+    });
+
+    for (const row of pageRows) {
+      const acct = accountLabel(accountsData.orgNames, row.org_id);
+      const mName = String(row.name ?? row.machine_id ?? "unknown");
+      const project = String(row.project ?? "").trim();
+      const purpose = String(row.purpose ?? "").trim();
+      const startedAt = row.last_started ? Date.parse(row.last_started) : NaN;
+
+      const projectText = project ? cut(esc(project), 900) : "-";
+      const purposeText = purpose
+        ? cut(esc(purpose), 900)
+        : "_No purpose set - use /note_";
+      const startedText = row.last_started ? whenText(row.last_started) : "never";
+
+      /** @type {string[]} */
+      const flags = [];
+      if (!purpose) flags.push(":warning: *No purpose*");
+
+      if (
+        Number.isNaN(startedAt) ||
+        now - startedAt > STALE_AFTER_MS
+      ) {
+        flags.push(":clock3: *Not started in 30 days*");
+      }
+
+      const sectionText = [
+        `*${esc(acct)}* · \`${safeCode(mName)}\``,
+        `*Project:* ${projectText}`,
+        `*Purpose:* ${purposeText}`,
+        `*Last started:* ${startedText}`,
+        ...(flags.length ? flags : []),
+      ].join("\n");
+
+      blocks.push({
+        type: "section",
+        text: {
+          type: "mrkdwn",
+          text: cut(sectionText, MAX_TEXT),
+        },
+      });
+    }
+  }
+
+  blocks.push({
+    type: "context",
+    elements: [
+      {
+        type: "mrkdwn",
+        text: cut(`Showing ${rows.length} tracked machines · ${pageCount} page${pageCount === 1 ? "" : "s"}`, 2000),
+      },
+    ],
   });
 
-  return { response_type: "ephemeral", text: "Tracked machines", blocks };
+  return {
+    response_type: "ephemeral",
+    text: "Tracked machines",
+    blocks: blocks.slice(0, 50),
+  };
 }
 
 /** /menu slash command: reply (within 3 s) with the panel, visible only to the caller.
@@ -2044,6 +2228,8 @@ export const __test = {
   resetAccountsCache: () => { accountsCache = null; },
   authorize,
   buildView,
+  statusBlocks,
+  sshItem,
   renderContainer,
   renderClassic,
   resultView,
