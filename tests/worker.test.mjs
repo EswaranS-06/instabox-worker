@@ -24,6 +24,9 @@ const {
   renderContainer,
   renderClassic,
   resultView,
+  resultViews,
+  errorView,
+  replyCards,
   separate,
   EVENT_CATALOG,
   upsertMachineOnWebhook,
@@ -66,6 +69,7 @@ const {
   safeError,
   accountPicker,
   pickedOrgs,
+  buildCommandPanelView,
   validateAccountLabelSyntax,
   validateApiKeyInput,
   validateWhsecInput,
@@ -512,23 +516,27 @@ test("Part 2: handleNoteCommand unknown label & upsert, handleMachinesCommand ou
     accountsData
   );
   assert.equal(okRes.text, "Machine note saved");
-  assert.ok(Array.isArray(okRes.blocks) && okRes.blocks.length === 2);
-  assert.match(okRes.blocks[1].fields[0].text, /E27/);
-  assert.match(okRes.blocks[1].fields[2].text, /secondbrain/);
-  assert.match(okRes.blocks[1].fields[3].text, /Postgres host/);
+  assert.ok(Array.isArray(okRes.blocks) && okRes.blocks.length === 1);
+  assert.equal(okRes.blocks[0].type, "container");
+  assert.equal(okRes.blocks[0].default_collapsed, true);
+  assert.match(okRes.blocks[0].child_blocks[0].fields[0].text, /E27/);
+  assert.match(okRes.blocks[0].child_blocks[0].fields[2].text, /secondbrain/);
+  assert.match(okRes.blocks[0].child_blocks[0].fields[3].text, /Postgres host/);
   assert.ok(upsertedArgs);
   assert.equal(upsertedArgs[3], "Postgres host");
   assert.equal(upsertedArgs[4], "secondbrain");
 
   const machinesRes = await handleMachinesCommand({ DB: fakeDb }, accountsData);
-  // 1 account entry (all 20 machines of org_test1) + 1 context footer = 2 blocks (<= 50)
-  assert.equal(machinesRes.blocks.length, 2);
-  assert.ok(machinesRes.blocks.length <= 50);
-  assert.match(machinesRes.blocks[0].text.text, /_no purpose set - use \/note_/i);
-  assert.match(machinesRes.blocks[0].text.text, /No purpose/);
-  assert.match(machinesRes.blocks[0].text.text, /Not started in 30 days/);
-  assert.match(machinesRes.blocks[1].elements[0].text, /Showing 1 accounts · 20 live machines/);
-  for (const b of machinesRes.blocks) {
+  // 1 account entry (all 20 machines of org_test1) + 1 context footer inside 1 container card
+  assert.equal(machinesRes.blocks.length, 1);
+  assert.equal(machinesRes.blocks[0].type, "container");
+  assert.equal(machinesRes.blocks[0].default_collapsed, true);
+  assert.ok(machinesRes.blocks[0].child_blocks.length <= 10);
+  assert.match(machinesRes.blocks[0].child_blocks[0].text.text, /_no purpose set - use \/note_/i);
+  assert.match(machinesRes.blocks[0].child_blocks[0].text.text, /No purpose/);
+  assert.match(machinesRes.blocks[0].child_blocks[0].text.text, /Not started in 30 days/);
+  assert.match(machinesRes.blocks[0].child_blocks[1].elements[0].text, /Showing 1 accounts · 20 live machines/);
+  for (const b of machinesRes.blocks[0].child_blocks) {
     if (b.text) assert.ok(b.text.text.length <= 3000);
   }
 });
@@ -2844,6 +2852,94 @@ test("Webhook D1 sync: late event, duplicate event, delete then stopped, machine
     );
     assert.equal(failRes.status, 200);
     assert.match(JSON.stringify(slackCards.at(-1)), /db\s*: FAILED/);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("Step 2: Slack UI container cards, open panels, multi-card split, response_url classic fallback, ephemeral privacy", async () => {
+  const db = makeStatefulMachineDb();
+  const env = {
+    PUBLIC_URL: "https://relay.example",
+    SLACK_SIGNING_SECRET: "slack_sec",
+    SLACK_ALLOWED_USERS: "U1",
+    SLACK_ALLOWED_CHANNEL: "C1",
+    INSTABOX_KEYS: JSON.stringify({ org_1: "ibk_1" }),
+    ORG_NAMES: JSON.stringify({ org_1: "E27" }),
+    DB: db,
+  };
+  resetAccountsCache();
+
+  // 1) resultViews splits 12 items into 3 cards, each <= 10 child blocks
+  const many = Array.from({ length: 12 }, (_, i) => ({ type: "section", text: { type: "mrkdwn", text: `item ${i}` } }));
+  const split = resultViews("List", "12 items", "info", many, "only visible to you");
+  assert.equal(split.length, 3);
+  for (const v of split) {
+    const c = renderContainer(v, "https://relay.example/icon/info.png").blocks[0];
+    assert.equal(c.type, "container");
+    assert.equal(c.default_collapsed, true);
+    assert.ok(c.child_blocks.length <= 10);
+  }
+
+  // 2) Command panel View stays open (default_collapsed: false) and keeps block_id/action_id
+  const sshPanel = buildCommandPanelView({ keys: { org_1: "ibk_1" }, orgNames: { org_1: "E27" }, whsecs: [], whsecByOrg: {} }, "/ssh");
+  assert.ok(sshPanel);
+  const sshCard = renderContainer(sshPanel, "https://relay.example/icon/info.png").blocks[0];
+  assert.equal(sshCard.default_collapsed, false);
+  assert.equal(sshCard.child_blocks.find((b) => b.block_id === "ib_menu")?.elements[0]?.action_id, "ib_pick");
+  assert.equal(sshCard.child_blocks.find((b) => b.block_id === "ib_panel_go")?.elements[0]?.action_id, "ib_m_sshgo");
+
+  // 3) Unauthorized slash command returns ephemeral container card
+  const deniedBody = new URLSearchParams({ command: "/menu", user_id: "U99", channel_id: "C1" }).toString();
+  const deniedRes = await worker.fetch(
+    new Request("https://relay.example/slack", { method: "POST", headers: await signSlack(deniedBody, "slack_sec"), body: deniedBody }),
+    env,
+    { waitUntil() {} }
+  );
+  const deniedJson = await deniedRes.json();
+  assert.equal(deniedJson.response_type, "ephemeral");
+  assert.equal(deniedJson.blocks[0].type, "container");
+  assert.equal(deniedJson.blocks[0].default_collapsed, true);
+  assert.equal(deniedJson.blocks[0].icon.image_url, "https://relay.example/icon/error.png");
+
+  // 4) /menu slash command returns open container card (default_collapsed: false)
+  const menuBody = new URLSearchParams({ command: "/menu", user_id: "U1", channel_id: "C1" }).toString();
+  const menuRes = await worker.fetch(
+    new Request("https://relay.example/slack", { method: "POST", headers: await signSlack(menuBody, "slack_sec"), body: menuBody }),
+    env,
+    { waitUntil() {} }
+  );
+  const menuJson = await menuRes.json();
+  assert.equal(menuJson.response_type, "ephemeral");
+  assert.equal(menuJson.blocks[0].type, "container");
+  assert.equal(menuJson.blocks[0].default_collapsed, false);
+
+  // 5) Slash command with response_url posts container and falls back to classic on HTTP 400
+  const origFetch = globalThis.fetch;
+  /** @type {any[]} */
+  const posted = [];
+  globalThis.fetch = async (url, init) => {
+    const body = JSON.parse(String(init?.body ?? "{}"));
+    posted.push({ url: String(url), body });
+    if (body.blocks?.[0]?.type === "container") return new Response("invalid_blocks", { status: 400 });
+    return new Response("ok", { status: 200 });
+  };
+  try {
+    const respUrl = "https://hooks.slack.com/commands/T1/123/abc";
+    const machBody = new URLSearchParams({ command: "/machines", user_id: "U1", channel_id: "C1", response_url: respUrl }).toString();
+    const promises = [];
+    const machRes = await worker.fetch(
+      new Request("https://relay.example/slack", { method: "POST", headers: await signSlack(machBody, "slack_sec"), body: machBody }),
+      env,
+      { waitUntil: (p) => promises.push(p) }
+    );
+    assert.equal(machRes.status, 200);
+    await Promise.all(promises);
+    assert.equal(posted.length, 2);
+    assert.equal(posted[0].body.response_type, "ephemeral");
+    assert.equal(posted[0].body.blocks[0].type, "container");
+    assert.equal(posted[1].body.response_type, "ephemeral");
+    assert.notEqual(posted[1].body.blocks[0].type, "container");
   } finally {
     globalThis.fetch = origFetch;
   }

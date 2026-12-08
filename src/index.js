@@ -72,6 +72,7 @@
  * @property {string} subtitle
  * @property {string} icon
  * @property {boolean} collapsed
+ * @property {boolean} [isPanel]    input panel that stays open by default
  * @property {any[]} body         child blocks shown when expanded (incl. buttons)
  * @property {any} footer         context block with the ids
  * @property {string} fallback    plain text for notifications
@@ -860,7 +861,7 @@ function renderContainer(view, iconUrl) {
         subtitle: { type: "plain_text", text: view.subtitle },
         icon: { type: "image", image_url: iconUrl, alt_text: view.title },
         is_collapsible: true,
-        default_collapsed: true, // every container starts collapsed
+        default_collapsed: view.isPanel ? false : true,
         child_blocks: [...view.body, view.footer],
       },
     ],
@@ -1054,6 +1055,32 @@ function resultView(title, subtitle, icon, body, footerText, fallback) {
   };
 }
 
+/** Splits long block lists into multiple result Views (<= 10 child blocks each).
+ * @param {string} title @param {string} subtitle @param {string} icon @param {any[]} body @param {string} footerText
+ * @param {string} [fallback] @returns {View[]} */
+function resultViews(title, subtitle, icon, body, footerText, fallback) {
+  const items = Array.isArray(body) ? body : [];
+  if (separate(items).length <= MAX_CARD_CHILDREN) {
+    return [resultView(title, subtitle, icon, items, footerText, fallback)];
+  }
+  const chunkSize = 5; // with dividers (5*2-1 = 9 <= MAX_CARD_CHILDREN)
+  /** @type {any[][]} */
+  const chunks = [];
+  for (let i = 0; i < items.length; i += chunkSize) {
+    chunks.push(items.slice(i, i + chunkSize));
+  }
+  return chunks.map((chunk, idx) => {
+    const pageSub = chunks.length > 1 ? `${subtitle} (${idx + 1}/${chunks.length})` : subtitle;
+    return resultView(title, pageSub, icon, chunk, footerText, idx === 0 ? fallback : `${title} (${idx + 1}/${chunks.length})`);
+  });
+}
+
+/** Builds an error container View.
+ * @param {string} message @param {string} [title] @param {string} [subtitle] @returns {View} */
+function errorView(message, title = "Error", subtitle = "InstaBox") {
+  return resultView(title, subtitle, "error", [noteBlock(esc(message))], "only visible to you", message);
+}
+
 /** @param {string} text */
 const noteBlock = (text) => ({ type: "section", text: { type: "mrkdwn", text: cut(text, MAX_TEXT) } });
 
@@ -1076,10 +1103,6 @@ async function postToResponseUrl(url, message) {
   }
 }
 
-/** @param {unknown} url @param {"ephemeral"|"in_channel"} visibility @param {string} text @param {any[]} [blocks] */
-const replyToSlack = (url, visibility, text, blocks) =>
-  postToResponseUrl(url, { response_type: visibility, replace_original: false, text, ...(blocks ? { blocks } : {}) });
-
 /** a container card as a reply; classic blocks if Slack refuses the container
  * @param {unknown} url @param {"ephemeral"|"in_channel"} visibility @param {View} view @param {string} base */
 async function replyCard(url, visibility, view, base) {
@@ -1089,6 +1112,19 @@ async function replyCard(url, visibility, view, base) {
   safeLog("container rejected by response_url, using classic layout");
   await postToResponseUrl(url, { ...head, ...renderClassic(view) });
 }
+
+/** Sends one or more container cards via response_url (with classic fallback).
+ * @param {unknown} url @param {"ephemeral"|"in_channel"} visibility @param {View | View[]} viewOrViews @param {string} base */
+async function replyCards(url, visibility, viewOrViews, base) {
+  const views = Array.isArray(viewOrViews) ? viewOrViews : [viewOrViews];
+  for (const v of views) {
+    await replyCard(url, visibility, v, base);
+  }
+}
+
+/** @param {unknown} url @param {"ephemeral"|"in_channel"} visibility @param {string} text @param {string} [base] */
+const replyToSlack = (url, visibility, text, base = "") =>
+  replyCard(url, visibility, errorView(text), base);
 
 /** Who may act, and where. Returns an error text, or null when allowed.
  * @param {Env} env @param {string} userId @param {string} channelId @returns {string|null} */
@@ -1204,21 +1240,21 @@ async function runCardAction(env, payload, base) {
   const click = payload.actions?.[0];
 
   const denied = authorize(env, userId, channelId);
-  if (denied) return replyToSlack(responseUrl, "ephemeral", denied);
+  if (denied) return replyToSlack(responseUrl, "ephemeral", denied, base);
 
   /** @type {any} */
   let value;
   try {
     value = JSON.parse(String(click?.value ?? ""));
   } catch {
-    return replyToSlack(responseUrl, "ephemeral", "This button is damaged. Wait for a fresh alert card.");
+    return replyToSlack(responseUrl, "ephemeral", "This button is damaged. Wait for a fresh alert card.", base);
   }
   const action = String(value?.a ?? "");
   const orgId = String(value?.o ?? "");
   const machineId = String(value?.m ?? "");
   const machineName = String(value?.n ?? machineId);
   if (!CARD_ACTIONS[action] || !ORG_ID.test(orgId) || !MACHINE_ID.test(machineId)) {
-    return replyToSlack(responseUrl, "ephemeral", "This button is damaged. Wait for a fresh alert card.");
+    return replyToSlack(responseUrl, "ephemeral", "This button is damaged. Wait for a fresh alert card.", base);
   }
 
   const accounts = await loadAccounts(env);
@@ -1226,15 +1262,15 @@ async function runCardAction(env, payload, base) {
   const verb = CARD_ACTIONS[action].label;
   const key = accounts.keys[orgId];
   if (!key) {
-    return replyToSlack(responseUrl, "ephemeral", `${verb} on ${account} not possible: no API key is stored for this account.`);
+    return replyToSlack(responseUrl, "ephemeral", `${verb} on ${account} not possible: no API key is stored for this account.`, base);
   }
 
   try {
     if (action === "ssh") {
       const res = await issueSshToken(env, key, machineId, userId, SSH_ONE_HOUR);
-      if (!res.ok) return replyToSlack(responseUrl, "ephemeral", explainFailure(verb, account, res.status, res.data, res.retryAfter));
+      if (!res.ok) return replyToSlack(responseUrl, "ephemeral", explainFailure(verb, account, res.status, res.data, res.retryAfter), base);
       const command = String(res.data?.command ?? "");
-      if (!command) return replyToSlack(responseUrl, "ephemeral", `${verb} on ${account} failed: no command in the reply.`);
+      if (!command) return replyToSlack(responseUrl, "ephemeral", `${verb} on ${account} failed: no command in the reply.`, base);
       safeLog(`ssh token issued: ${machineId} by ${userId}`);
       return deliverSsh(base, {
         responseUrl, ttl: SSH_ONE_HOUR, labels: [account],
@@ -1252,10 +1288,10 @@ async function runCardAction(env, payload, base) {
       return replyCard(responseUrl, "in_channel", card, base);
     }
     safeLog(`action failed: ${action} ${machineId} status=${result.status} code=${result.data?.code ?? result.data?.error?.code ?? "-"}`);
-    return replyToSlack(responseUrl, "ephemeral", explainFailure(verb, account, result.status, result.data, result.retryAfter));
+    return replyToSlack(responseUrl, "ephemeral", explainFailure(verb, account, result.status, result.data, result.retryAfter), base);
   } catch (err) {
     safeLog("action error:", String(err));
-    return replyToSlack(responseUrl, "ephemeral", `${verb} on ${account} failed: could not reach InstaBox.`);
+    return replyToSlack(responseUrl, "ephemeral", `${verb} on ${account} failed: could not reach InstaBox.`, base);
   }
 }
 
@@ -1362,7 +1398,25 @@ function buildCommandPanel(accountsData, command) {
   return blocks;
 }
 
-/** The panel shown by /menu (plain blocks, only Slack-documented types).
+/** Builds a container View for a slash command panel (stays open by default).
+ * @param {AccountsData} accountsData @param {string} command @returns {View|null} */
+function buildCommandPanelView(accountsData, command) {
+  const blocks = buildCommandPanel(accountsData, command);
+  if (!blocks) return null;
+  const header = blocks[0]?.type === "header" ? String(blocks[0]?.text?.text ?? "InstaBox control") : "InstaBox control";
+  const body = blocks[0]?.type === "header" ? blocks.slice(1) : blocks;
+  return {
+    title: cut(header, MAX_TITLE),
+    subtitle: command === "/menu" ? "Control panel" : command,
+    icon: "info",
+    collapsed: false,
+    isPanel: true,
+    body: body.slice(0, MAX_CARD_CHILDREN),
+    footer: { type: "context", elements: [{ type: "mrkdwn", text: "only visible to you" }] },
+    fallback: header,
+  };
+}
+/** Builds the /menu control panel blocks.
  * @param {AccountsData} accountsData */
 function buildMenuBlocks(accountsData) {
   return [
@@ -1571,15 +1625,15 @@ async function runMenuAction(env, payload, requestedOp, base) {
   const channelId = String(payload.channel?.id ?? payload.container?.channel_id ?? "");
 
   const denied = authorize(env, userId, channelId);
-  if (denied) return replyToSlack(responseUrl, "ephemeral", denied);
-  if (!(op in MENU_VERBS) && !ACTIONS[op]) return replyToSlack(responseUrl, "ephemeral", "Unknown button.");
+  if (denied) return replyToSlack(responseUrl, "ephemeral", denied, base);
+  if (!(op in MENU_VERBS) && !ACTIONS[op]) return replyToSlack(responseUrl, "ephemeral", "Unknown button.", base);
 
   const accountsData = await loadAccounts(env);
   const keys = accountsData.keys;
   const accounts = menuAccounts(accountsData);
   const picked = op === "all" ? accounts.map((a) => a.orgId) : pickedOrgs(payload);
   const chosen = accounts.filter((a) => picked.includes(a.orgId));
-  if (chosen.length === 0) return replyToSlack(responseUrl, "ephemeral", "Tick at least one account first.");
+  if (chosen.length === 0) return replyToSlack(responseUrl, "ephemeral", "Tick at least one account first.", base);
 
   const triggerId = String(payload.trigger_id ?? crypto.randomUUID());
   const results = await Promise.all(chosen.map((a) => menuJob(env, a, keys[a.orgId], op, userId, triggerId)));
@@ -1592,7 +1646,9 @@ async function runMenuAction(env, payload, requestedOp, base) {
   // SSH commands are secrets: shown only to the person who asked
   if (SSH_OPS[op]) {
     const failedBlocks = results.filter((r) => !r.ok).flatMap((r) => r.blocks);
-    if (failedBlocks.length) await replyToSlack(responseUrl, "ephemeral", "SSH token problems", failedBlocks);
+    if (failedBlocks.length) {
+      await replyCards(responseUrl, "ephemeral", resultViews("SSH token problems", labels.join(", "), "error", failedBlocks, `requested by <@${userId}>`, "SSH token problems"), base);
+    }
     if (succeeded.length === 0) return;
     const secretBlocks = results.filter((r) => r.ok).flatMap((r) => r.blocks);
     return deliverSsh(base, { responseUrl, ttl: SSH_OPS[op], labels: succeeded, body: secretBlocks });
@@ -1603,10 +1659,10 @@ async function runMenuAction(env, payload, requestedOp, base) {
   const title = isReadOnly || op === "snap" ? verb : `${verb} requested`;
   if (succeeded.length === 0) {
     // everything failed: tell only the person who asked
-    return replyCard(responseUrl, "ephemeral", resultView(title, labels.join(", "), "error", blocks, `requested by <@${userId}>`, `${verb}: ${labels.join(", ")}`), base);
+    return replyCards(responseUrl, "ephemeral", resultViews(title, labels.join(", "), "error", blocks, `requested by <@${userId}>`, `${verb}: ${labels.join(", ")}`), base);
   }
-  const card = resultView(title, labels.join(", "), ICON_FOR_ACTION[op] ?? "info", blocks, `requested by <@${userId}>`, `<@${userId}> ${verb}: ${labels.join(", ")}`);
-  return replyCard(responseUrl, "in_channel", card, base);
+  const cards = resultViews(title, labels.join(", "), ICON_FOR_ACTION[op] ?? "info", blocks, `requested by <@${userId}>`, `<@${userId}> ${verb}: ${labels.join(", ")}`);
+  return replyCards(responseUrl, "in_channel", cards, base);
 }
 
 const NOTE_MODAL_CALLBACK_ID = "ib_note_modal";
@@ -1962,15 +2018,15 @@ async function handleNoteModalSubmission(env, payload) {
 
 /**
  * Opens the note modal from a card's "Note" button click.
- * @param {Env} env @param {any} payload
+ * @param {Env} env @param {any} payload @param {string} [base]
  */
-async function openNoteModalFromButton(env, payload) {
+async function openNoteModalFromButton(env, payload, base = "") {
   const responseUrl = payload?.response_url;
   const userId = String(payload?.user?.id ?? "");
   const channelId = String(payload?.channel?.id ?? payload?.container?.channel_id ?? "");
   const denied = authorize(env, userId, channelId);
   if (denied) {
-    await postToResponseUrl(responseUrl, { response_type: "ephemeral", text: denied });
+    await replyToSlack(responseUrl, "ephemeral", denied, base);
     return;
   }
 
@@ -1979,7 +2035,7 @@ async function openNoteModalFromButton(env, payload) {
   try {
     val = JSON.parse(String(payload?.actions?.[0]?.value ?? "{}"));
   } catch {
-    await postToResponseUrl(responseUrl, { response_type: "ephemeral", text: "This button is damaged. Wait for a fresh alert card." });
+    await replyToSlack(responseUrl, "ephemeral", "This button is damaged. Wait for a fresh alert card.", base);
     return;
   }
 
@@ -1998,10 +2054,7 @@ async function openNoteModalFromButton(env, payload) {
   });
   const opened = await openSlackModal(env, payload?.trigger_id, view);
   if (!opened.ok) {
-    await postToResponseUrl(responseUrl, {
-      response_type: "ephemeral",
-      text: `Could not open note modal (${opened.error}).`,
-    });
+    await replyToSlack(responseUrl, "ephemeral", `Could not open note modal (${opened.error}).`, base);
   }
 }
 
@@ -2044,11 +2097,11 @@ async function handleNoteModalMachineSelect(env, payload) {
 /**
  * Reconciles tracked machines from InstaBox API for all configured accounts (max 5 in parallel)
  * and posts per-account status (machine, "no machine", or error).
- * @param {Env} env @param {AccountsData} accountsData @param {unknown} responseUrl
+ * @param {Env} env @param {AccountsData} accountsData @param {unknown} responseUrl @param {string} [base]
  */
-async function refreshMachines(env, accountsData, responseUrl) {
+async function refreshMachines(env, accountsData, responseUrl, base = "") {
   if (!env.DB) {
-    await postToResponseUrl(responseUrl, { response_type: "ephemeral", text: "Database (DB) is not configured." });
+    await replyToSlack(responseUrl, "ephemeral", "Database (DB) is not configured.", base);
     return;
   }
 
@@ -2078,16 +2131,18 @@ async function refreshMachines(env, accountsData, responseUrl) {
 
   const summary = `${liveCount} live machines, ${removedCount} removed`;
   /** @type {any[]} */
-  const blocks = [{ type: "section", text: { type: "mrkdwn", text: `*${esc(summary)}*` } }];
-  for (let i = 0; i < lines.length && blocks.length < 49; i += 10) {
-    blocks.push({ type: "section", text: { type: "mrkdwn", text: cut(lines.slice(i, i + 10).join("\n"), MAX_TEXT) } });
+  const body = [];
+  for (let i = 0; i < lines.length; i += 5) {
+    body.push(noteBlock(lines.slice(i, i + 5).join("\n")));
   }
+  if (body.length === 0) body.push(noteBlock("_No accounts configured._"));
 
-  await postToResponseUrl(responseUrl, {
-    response_type: "ephemeral",
-    text: summary,
-    blocks,
-  });
+  await replyCards(
+    responseUrl,
+    "ephemeral",
+    resultViews("Machines refreshed", summary, "info", body, "only visible to you", summary),
+    base
+  );
 }
 
 const SNAP_STEP1_CALLBACK_ID = "ib_snap_step1";
@@ -4208,24 +4263,28 @@ function resolveAccountByLabel(accountsData, input) {
 
 /**
  * Handles `/note <account> <text>` slash command.
- * @param {URLSearchParams} form @param {Env} env @param {AccountsData} accountsData
- * @returns {Promise<{ response_type: string, text: string, blocks?: any[] }>}
+ * @param {URLSearchParams} form @param {Env} env @param {AccountsData} accountsData @param {string} [base]
+ * @returns {Promise<{ response_type: string, text: string, blocks?: any[], views: View[] }>}
  */
-async function handleNoteCommand(form, env, accountsData) {
+async function handleNoteCommand(form, env, accountsData, base = "") {
+  /** @param {View} view */
+  const card = (view) => ({
+    response_type: "ephemeral",
+    ...renderContainer(view, `${base}/icon/${view.icon}.png`),
+    views: [view],
+  });
+
   if (!env.DB) {
-    return { response_type: "ephemeral", text: "Database (DB) is not configured." };
+    return card(errorView("Database (DB) is not configured."));
   }
 
   const parsed = parseNoteCommand(form.get("text"));
-  if ("error" in parsed) return { response_type: "ephemeral", text: parsed.error };
+  if ("error" in parsed) return card(errorView(parsed.error));
 
   const resolved = resolveAccountByLabel(accountsData, parsed.labelInput);
   if (!resolved.orgId || !resolved.label) {
     const list = resolved.validLabels.length ? resolved.validLabels.join(", ") : "none";
-    return {
-      response_type: "ephemeral",
-      text: `Unknown account "${esc(parsed.labelInput)}". Valid labels: ${esc(list)}.`,
-    };
+    return card(errorView(`Unknown account "${parsed.labelInput}". Valid labels: ${list}.`));
   }
 
   let machineId = "";
@@ -4268,10 +4327,7 @@ async function handleNoteCommand(form, env, accountsData) {
   }
 
   if (!machineId) {
-    return {
-      response_type: "ephemeral",
-      text: `No machine found for *${esc(resolved.label)}* yet.`,
-    };
+    return card(errorView(`No machine found for *${esc(resolved.label)}* yet.`));
   }
 
   const now = new Date().toISOString();
@@ -4304,10 +4360,7 @@ async function handleNoteCommand(form, env, accountsData) {
     ).run();
   } catch (err) {
     safeError("save note failed:", String(err));
-    return {
-      response_type: "ephemeral",
-      text: "Failed to save note to D1.",
-    };
+    return card(errorView("Failed to save note to D1."));
   }
 
   const projectText = parsed.project ? cut(esc(parsed.project), 1900) : "-";
@@ -4315,17 +4368,11 @@ async function handleNoteCommand(form, env, accountsData) {
     ? cut(esc(parsed.purpose), 1900)
     : "_No purpose set - use /note_";
 
-  return {
-    response_type: "ephemeral",
-    text: "Machine note saved",
-    blocks: [
-      {
-        type: "section",
-        text: {
-          type: "mrkdwn",
-          text: ":white_check_mark: *Machine note saved*",
-        },
-      },
+  const view = resultView(
+    "Machine note saved",
+    `${resolved.label} · ${machineName}`,
+    "info",
+    [
       {
         type: "section",
         fields: [
@@ -4339,18 +4386,33 @@ async function handleNoteCommand(form, env, accountsData) {
         })),
       },
     ],
-  };
+    "only visible to you",
+    "Machine note saved"
+  );
+  return card(view);
 }
 
 /**
  * Handles `/machines` slash command: lists one entry per account (machine + state, or "no machine"),
  * with no 20-row cap and staying within Slack's 50 blocks.
- * @param {Env} env @param {AccountsData} accountsData
- * @returns {Promise<{ response_type: string, text: string, blocks?: any[] }>}
+ * @param {Env} env @param {AccountsData} accountsData @param {string} [base]
+ * @returns {Promise<{ response_type: string, text: string, blocks?: any[], views: View[] }>}
  */
-async function handleMachinesCommand(env, accountsData) {
+async function handleMachinesCommand(env, accountsData, base = "") {
+  /** @param {View | View[]} viewOrViews */
+  const cards = (viewOrViews) => {
+    const views = Array.isArray(viewOrViews) ? viewOrViews : [viewOrViews];
+    const first = renderContainer(views[0], `${base}/icon/${views[0].icon}.png`);
+    return {
+      response_type: "ephemeral",
+      text: first.text,
+      blocks: views.flatMap((v) => renderContainer(v, `${base}/icon/${v.icon}.png`).blocks).slice(0, 50),
+      views,
+    };
+  };
+
   if (!env.DB) {
-    return { response_type: "ephemeral", text: "Database (DB) is not configured." };
+    return cards(errorView("Database (DB) is not configured."));
   }
 
   /** @type {any[]} */
@@ -4364,7 +4426,7 @@ async function handleMachinesCommand(env, accountsData) {
     rows = Array.isArray(results) ? results : [];
   } catch (err) {
     safeError("machines list failed:", String(err));
-    return { response_type: "ephemeral", text: "Failed to read machines from D1." };
+    return cards(errorView("Failed to read machines from D1."));
   }
 
   const accounts = menuAccounts(accountsData);
@@ -4391,7 +4453,7 @@ async function handleMachinesCommand(env, accountsData) {
   }
 
   if (entries.length === 0) {
-    return { response_type: "ephemeral", text: "No accounts or machines recorded yet." };
+    return cards(errorView("No accounts or machines recorded yet."));
   }
 
   const STALE_AFTER_MS = 30 * 24 * 60 * 60 * 1000;
@@ -4426,36 +4488,17 @@ async function handleMachinesCommand(env, accountsData) {
   });
 
   /** @type {any[]} */
-  const blocks = [];
-  if (itemTexts.length <= 45) {
-    for (const t of itemTexts) {
-      blocks.push({ type: "section", text: { type: "mrkdwn", text: cut(t, MAX_TEXT) } });
-    }
-  } else {
-    const chunkSize = Math.ceil(itemTexts.length / 45);
-    for (let i = 0; i < itemTexts.length && blocks.length < 49; i += chunkSize) {
-      blocks.push({
-        type: "section",
-        text: { type: "mrkdwn", text: cut(itemTexts.slice(i, i + chunkSize).join("\n\n"), MAX_TEXT) },
-      });
-    }
-  }
-
-  blocks.push({
-    type: "context",
-    elements: [
-      {
-        type: "mrkdwn",
-        text: cut(`Showing ${entries.length} accounts · ${rows.length} live machines`, 2000),
-      },
-    ],
-  });
-
-  return {
-    response_type: "ephemeral",
-    text: "Tracked machines",
-    blocks: blocks.slice(0, 50),
-  };
+  const sectionBlocks = itemTexts.map((t) => noteBlock(t));
+  return cards(
+    resultViews(
+      "Tracked machines",
+      `${entries.length} accounts · ${rows.length} live`,
+      "info",
+      sectionBlocks,
+      `Showing ${entries.length} accounts · ${rows.length} live machines`,
+      "Tracked machines"
+    )
+  );
 }
 
 const DELETE_MODAL_CALLBACK_ID = "ib_delete_modal";
@@ -4700,14 +4743,31 @@ async function handleDeleteModalSubmission(env, payload) {
 
 /** /menu slash command: reply (within 3 s) with the panel, visible only to the caller.
  * 
- * @param {URLSearchParams} form @param {Env} env @param {Ctx} [ctx] @returns {Promise<Response>} */
-async function handleSlashCommand(form, env, ctx) {
+ * @param {URLSearchParams} form @param {Env} env @param {Ctx} [ctx] @param {string} [base] @returns {Promise<Response>} */
+async function handleSlashCommand(form, env, ctx, base = "") {
   /** @param {any} body */
   const json = (body) => new Response(JSON.stringify(body), { headers: { "content-type": "application/json" } });
+  /** @param {"ephemeral"|"in_channel"} visibility @param {View | View[]} viewOrViews */
+  const sendSlashCard = async (visibility, viewOrViews) => {
+    const views = Array.isArray(viewOrViews) ? viewOrViews : [viewOrViews];
+    const responseUrl = form.get("response_url");
+    if (isSlackResponseUrl(responseUrl)) {
+      const work = replyCards(responseUrl, visibility, views, base);
+      if (ctx?.waitUntil) ctx.waitUntil(work);
+      else await work;
+      return new Response("");
+    }
+    const first = renderContainer(views[0], `${base}/icon/${views[0].icon}.png`);
+    return json({
+      response_type: visibility,
+      text: first.text,
+      blocks: views.flatMap((v) => renderContainer(v, `${base}/icon/${v.icon}.png`).blocks).slice(0, 50),
+    });
+  };
   const userId = form.get("user_id") ?? "";
   const channelId = form.get("channel_id") ?? "";
   const denied = authorize(env, userId, channelId);
-  if (denied) return json({ response_type: "ephemeral", text: denied });
+  if (denied) return await sendSlashCard("ephemeral", errorView(denied, "Access denied"));
   const accountsData = await loadAccounts(env);
   const command = String(form.get("command") ?? "");
   if (command === "/note") {
@@ -4720,49 +4780,50 @@ async function handleSlashCommand(form, env, ctx) {
       const view = buildNoteModal({ channelId, machines, orgNames: accountsData.orgNames, deletedPurposes });
       const opened = await openSlackModal(env, form.get("trigger_id"), view);
       if (!opened.ok) {
-        return json({
-          response_type: "ephemeral",
-          text: `Could not open note modal (${opened.error}). Use \`/note <account> <purpose>\` instead.`,
-        });
+        return await sendSlashCard(
+          "ephemeral",
+          errorView(`Could not open note modal (${opened.error}). Use \`/note <account> <purpose>\` instead.`)
+        );
       }
       return new Response("");
     }
-    return json(await handleNoteCommand(form, env, accountsData));
+    const res = await handleNoteCommand(form, env, accountsData, base);
+    return await sendSlashCard("ephemeral", res.views);
   }
   if (command === "/add") {
     if (!String(env.ENCRYPTION_KEY ?? "").trim()) {
-      return json({ response_type: "ephemeral", text: "Cannot add accounts: ENCRYPTION_KEY is not configured." });
+      return await sendSlashCard("ephemeral", errorView("Cannot add accounts: ENCRYPTION_KEY is not configured."));
     }
     if (!env.DB) {
-      return json({ response_type: "ephemeral", text: "Cannot add accounts: database (DB) is not configured." });
+      return await sendSlashCard("ephemeral", errorView("Cannot add accounts: database (DB) is not configured."));
     }
     if (!String(env.SLACK_BOT_TOKEN ?? "").trim()) {
-      return json({ response_type: "ephemeral", text: "Cannot open /add modal: SLACK_BOT_TOKEN is not configured." });
+      return await sendSlashCard("ephemeral", errorView("Cannot open /add modal: SLACK_BOT_TOKEN is not configured."));
     }
     const view = buildAddModal({ channelId });
     const opened = await openSlackModal(env, form.get("trigger_id"), view);
     if (!opened.ok) {
-      return json({ response_type: "ephemeral", text: `Could not open add account modal (${opened.error}).` });
+      return await sendSlashCard("ephemeral", errorView(`Could not open add account modal (${opened.error}).`));
     }
     return new Response("");
   }
   if (command === "/create") {
     const accounts = menuAccounts(accountsData);
     if (accounts.length === 0) {
-      return json({ response_type: "ephemeral", text: "No account has an API key stored yet. Add one with /add or scripts/add-account.mjs." });
+      return await sendSlashCard("ephemeral", errorView("No account has an API key stored yet. Add one with /add or scripts/add-account.mjs."));
     }
     const liveCounts = await listLiveOrgCounts(env);
     const view = buildCreateStep1Modal({ channelId, accounts, liveCounts });
     const opened = await openSlackModal(env, form.get("trigger_id"), view);
     if (!opened.ok) {
-      return json({ response_type: "ephemeral", text: `Could not open create modal (${opened.error}).` });
+      return await sendSlashCard("ephemeral", errorView(`Could not open create modal (${opened.error}).`));
     }
     return new Response("");
   }
   if (command === "/delete") {
     const accounts = menuAccounts(accountsData);
     if (accounts.length === 0) {
-      return json({ response_type: "ephemeral", text: "No account has an API key stored yet. Add one with /add or scripts/add-account.mjs." });
+      return await sendSlashCard("ephemeral", errorView("No account has an API key stored yet. Add one with /add or scripts/add-account.mjs."));
     }
     const liveRows = await listMachinesForModal(env);
     /** @type {Record<string, any>} */
@@ -4774,36 +4835,43 @@ async function handleSlashCommand(form, env, ctx) {
     const view = buildDeleteModal({ channelId, accounts, liveByOrg });
     const opened = await openSlackModal(env, form.get("trigger_id"), view);
     if (!opened.ok) {
-      return json({ response_type: "ephemeral", text: `Could not open delete modal (${opened.error}).` });
+      return await sendSlashCard("ephemeral", errorView(`Could not open delete modal (${opened.error}).`));
     }
     return new Response("");
   }
   if (command === "/snap") {
     const accounts = menuAccounts(accountsData);
     if (accounts.length === 0) {
-      return json({ response_type: "ephemeral", text: "No account has an API key stored yet. Add one with scripts/add-account.mjs." });
+      return await sendSlashCard("ephemeral", errorView("No account has an API key stored yet. Add one with scripts/add-account.mjs."));
     }
     const view = buildSnapStep1Modal({ channelId, accounts });
     const opened = await openSlackModal(env, form.get("trigger_id"), view);
     if (!opened.ok) {
-      return json({ response_type: "ephemeral", text: `Could not open snapshot modal (${opened.error}).` });
+      return await sendSlashCard("ephemeral", errorView(`Could not open snapshot modal (${opened.error}).`));
     }
     return new Response("");
   }
   if (command === "/machines") {
     const sub = String(form.get("text") ?? "").trim().toLowerCase();
     if (sub === "refresh") {
-      const work = refreshMachines(env, accountsData, form.get("response_url"));
+      const work = refreshMachines(env, accountsData, form.get("response_url"), base);
       if (ctx?.waitUntil) ctx.waitUntil(work);
       else await work;
-      return json({ response_type: "ephemeral", text: "Refreshing machines..." });
+      if (isSlackResponseUrl(form.get("response_url"))) return new Response("");
+      return await sendSlashCard(
+        "ephemeral",
+        resultView("Refreshing machines", "Syncing all accounts…", "info", [noteBlock("Checking all configured accounts in the background.")], "only visible to you", "Refreshing machines...")
+      );
     }
-    return json(await handleMachinesCommand(env, accountsData));
+    const res = await handleMachinesCommand(env, accountsData, base);
+    return await sendSlashCard("ephemeral", res.views);
   }
-  if (menuAccounts(accountsData).length === 0) return json({ response_type: "ephemeral", text: "No account has an API key stored yet. Add one with scripts/add-account.mjs." });
-  const blocks = buildCommandPanel(accountsData, command);
-  if (!blocks) return json({ response_type: "ephemeral", text: "Unknown command." });
-  return json({ response_type: "ephemeral", text: "InstaBox control", blocks });
+  if (menuAccounts(accountsData).length === 0) {
+    return await sendSlashCard("ephemeral", errorView("No account has an API key stored yet. Add one with scripts/add-account.mjs."));
+  }
+  const panelView = buildCommandPanelView(accountsData, command);
+  if (!panelView) return await sendSlashCard("ephemeral", errorView("Unknown command."));
+  return await sendSlashCard("ephemeral", panelView);
 }
 
 /**
@@ -4818,8 +4886,9 @@ async function handleSlackInteraction(req, env, ctx) {
     return new Response("bad signature", { status: 401 });
   }
 
+  const base = (env.PUBLIC_URL ?? new URL(req.url).origin).replace(/\/$/, "");
   const form = new URLSearchParams(raw);
-  if (form.has("command")) return await handleSlashCommand(form, env, ctx);
+  if (form.has("command")) return await handleSlashCommand(form, env, ctx, base);
 
   /** @type {any} */
   let payload;
@@ -4829,7 +4898,6 @@ async function handleSlackInteraction(req, env, ctx) {
     return new Response("bad payload", { status: 400 });
   }
 
-  const base = (env.PUBLIC_URL ?? new URL(req.url).origin).replace(/\/$/, "");
   if (payload?.type === "view_submission") {
     const cb = String(payload?.view?.callback_id ?? "");
     if (cb === NOTE_MODAL_CALLBACK_ID) return await handleNoteModalSubmission(env, payload);
@@ -4848,7 +4916,7 @@ async function handleSlackInteraction(req, env, ctx) {
   if (payload?.type === "block_actions") {
     if (payload?.view?.callback_id === NOTE_MODAL_CALLBACK_ID && actionId === "machine_id") {
       await handleNoteModalMachineSelect(env, payload);
-    } else if (actionId === "ib_note") await openNoteModalFromButton(env, payload);
+    } else if (actionId === "ib_note") await openNoteModalFromButton(env, payload, base);
     else if (actionId.startsWith("ib_m_")) ctx.waitUntil(runMenuAction(env, payload, actionId.slice(5), base));
     else if (actionId.startsWith("ib_") && actionId !== PICK_ACTION_ID) ctx.waitUntil(runCardAction(env, payload, base));
   }
@@ -5022,6 +5090,9 @@ export const __test = {
   renderContainer,
   renderClassic,
   resultView,
+  resultViews,
+  errorView,
+  replyCards,
   separate,
   EVENT_CATALOG,
   accountLabel,
@@ -5071,6 +5142,7 @@ export const __test = {
   accountPicker,
   pickedOrgs,
   buildCommandPanel,
+  buildCommandPanelView,
   buildMenuBlocks,
   validateAccountLabelSyntax,
   validateApiKeyInput,
