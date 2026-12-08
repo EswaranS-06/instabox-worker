@@ -1931,7 +1931,7 @@ echo "Upserted ${{ORG_ID:-}} (${{LABEL:-}}) key=${{API_KEY:-}} wh=${{WHSEC:-}} E
         let _ = ibx_script;
         let ibx_cmd = format!(
             r#"@echo off
->> "{log}" echo KEY=%INSTABOX_API_KEY% ARGS=%*
+>> "{log}" echo CLI ARGV=%* ^| KEY=%INSTABOX_API_KEY%
 if "%1"=="--quiet" shift
 if "%1"=="--version" (
   echo instabox 0.8.499-fake
@@ -2157,7 +2157,14 @@ async fn phase3_account_onboard_sync_health_and_secret_redaction() {
     // Verify fake node received exact env vars & cwd = worker_dir
     let node_log_txt = fs::read_to_string(&node_log).unwrap();
     let first_node = node_log_txt.lines().next().unwrap();
-    assert!(first_node.contains(&format!("CWD={}", worker_dir.display())));
+    let logged_cwd = first_node
+        .split('|')
+        .find_map(|p| p.strip_prefix("CWD="))
+        .unwrap_or("");
+    assert_eq!(
+        fs::canonicalize(logged_cwd).unwrap_or_else(|_| std::path::PathBuf::from(logged_cwd)),
+        fs::canonicalize(&worker_dir).unwrap_or_else(|_| worker_dir.clone())
+    );
     assert!(first_node.contains("ARGS=scripts/add-account.mjs"));
     assert!(first_node.contains("ORG_ID=org_onboard42"));
     assert!(first_node.contains("LABEL=E42"));
