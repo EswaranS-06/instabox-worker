@@ -2568,6 +2568,12 @@ async fn platform_find_executable_with_spaces_and_cmd() {
     };
 
     let found = ibx::platform::find_executable_in_path("mytool", Some(spaced_dir.as_os_str()));
+    #[cfg(windows)]
+    assert_eq!(
+        found.to_string_lossy().to_ascii_lowercase(),
+        expected.to_string_lossy().to_ascii_lowercase()
+    );
+    #[cfg(not(windows))]
     assert_eq!(found, expected);
 }
 
