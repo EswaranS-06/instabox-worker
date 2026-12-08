@@ -1,0 +1,397 @@
+usage: instabox [global flags] <command> [flags] [args]
+
+A new sandbox is 4 vCPU and 8 GB of memory unless you pick another size of your
+plan with create --vcpus and --mem-mib: Pro 2/4, 4/8, 8/16; Builder 2/4 up to 16/32;
+Team 2/4 up to 32/64.
+The free plan creates from the agent-browser, android, omarchy or ci template (or a snapshot) only.
+How many sandboxes and snapshots you can have depends on your plan;
+`instabox usage` shows your counts and limits.
+
+auth:
+  login [--provider github|google|email] [--no-browser] [--invite-code CODE]
+                        sign in with a device code: open the printed page (opened for
+                        you when there is a browser) and enter the code (--provider:
+                        GitHub, Google or email; --no-browser: only print the page and code)
+  login --agent [--name N] [--scope S ...] [--expires-in-days N] [--no-wait]
+                        agent sign-in, with no browser and nobody present: register,
+                        print a claim page and code for the account owner, wait until
+                        they approve (on the dashboard or with claim) and store the API
+                        key they grant (--no-wait: print and exit; run again to finish)
+  claim <code> [--scope S ...] [--expires-in-days N] [--deny] [--yes]
+                        signed in: approve (or --deny) an agent that printed <code>;
+                        it gets an API key of your account with the scopes you grant
+  logout                revoke and forget stored credentials
+  whoami                show the signed-in user
+
+api keys (for programs, CI and agents; manage them from a sign-in, not with a key):
+  keys create --name N [--scope S ...] [--expires-in-days N] [--json]
+                        prints the secret once; S: machines:read, machines:write
+                        (incl. SSH and exec), machines:delete, images:read,
+                        images:write, images:delete (machines:* cover sandboxes,
+                        images:* snapshots)
+                        (default: machines:read machines:write machines:delete images:read)
+  keys ls [--json]
+  keys rm <key-id> [--yes]  revoke a key
+                        (every key belongs to one org: without --org, your personal org)
+  keys create|ls|rm --org W
+                        an org's keys: each reaches that org alone; a workspace's
+                        outlives whoever made it (no --scope: it manages the workspace)
+  With INSTABOX_API_KEY=ibk_... set, every other command uses the key instead of
+  stored credentials (INSTABOX_API_URL picks the server).
+
+sandboxes:
+  templates [--all] [--json [--latest]]
+                        what a sandbox can start from: one row per template (--all: every version)
+  ls [--meta K=V ...] [--json]   --meta: only sandboxes with that metadata (all must match)
+  create [--name N] [--template T | --snapshot S] [--vcpus N --mem-mib M]
+         [--auto-suspend 10m|0] [--max-run-minutes N] [--delete-after D] [--meta K=V ...] [--user U] [--org O] [--no-wait]
+         [--no-vault] [--secrets all|NAME,NAME|none] [--fail-fast] [--setup-file PATH|-] [--wait-setup]
+         [--block-outbound | --allow-domain D ... --allow-cidr C ...]
+         [--devcontainer [PATH|DIR]] [--ready-timeout D] [--json]
+                        start a new sandbox from a template (default: agent-browser;
+                        the free plan: it, android, omarchy or ci) or one of your snapshots, at the
+                        default size or another of your plan's (--vcpus 2 --mem-mib
+                        4096; workspace ls --json lists them as allowedSpecs); it pauses
+                        after 30 minutes idle unless --auto-suspend says otherwise
+                        (paid: 5m-30m or 0, idle pause off, below 5m or above 30m
+                        refused; the free sandbox: 30m, another value refused;
+                        instabox.sh/docs/machines/auto-pause). Max runtime is independent
+                        (free: 120 minutes a run, growing with use up to 480; paid: unlimited).
+                        Its Linux user is your username (--user:
+                        another; a snapshot keeps its own). --setup-file runs a script
+                        (at most 64 KB; by its #! line, else bash) once it runs; a
+                        failed script exits with its code and keeps the sandbox;
+                        get --json shows metadata.setupStatus and setupLog.
+                        --devcontainer applies a devcontainer.json: workspace pushed
+                        into workspaceFolder, containerEnv/remoteEnv, features,
+                        lifecycle commands; image/build not booted (VM templates).
+                        --ready-timeout D (1s-1h): not running D after the request,
+                        create tries to delete it and exits 6 (create_timeout;
+                        --json: machineId, deleted, createRunning: a create still
+                        running cannot be deleted yet). Not a lifetime limit
+  get <id-or-name> [--json]
+  rename <id-or-name> <new-name>
+                        rename a sandbox in place, in any state: its ID, public
+                        port URLs and SSH certificate stay; a Host instabox-<old>
+                        block from ssh-config in ~/.ssh/config is renamed too
+  start|stop|suspend|resume|rm <id-or-name> [--no-wait]
+                        suspend pauses a sandbox (pause works too) and resume picks
+                        up where it left off, processes included; stop shuts it
+                        down; rm deletes it
+  rm, snapshot rm, keys rm, secrets rm, vault rm, workspace rm-member and delete
+                        ask y/N first on a terminal; --yes (-y, --force) skips it.
+                        Off a terminal pass --yes (or pipe y): with no answer they
+                        delete nothing and fail
+  start|resume <id-or-name> --no-vault   turn off Vault delivery (Secret selections are unchanged)
+  start <id-or-name> --queue [--queue-timeout D]
+                        a GPU sandbox: see GPU queue below
+  start <id-or-name> --rescue
+                        boot a stopped sandbox without running its data-init.d
+                        hooks (/usr/local/lib/instabox/data-init.d), so a hook
+                        that blocks the boot can be fixed from inside; the next
+                        start runs them again. A running sandbox is refused:
+                        stop it first. A paused one is refused too: resume it,
+                        then stop it
+  restart <id-or-name> [--timeout 60s] [--json]
+                        power-cycle a sandbox that stopped answering (recover works
+                        too): stop, then start; disks stay, processes do not. A guest
+                        not shut down by --timeout is killed
+  restore <id-or-name> [--snapshot S] [--stopped] [--timeout 60s] [--yes] [--no-wait] [--json]
+                        put the sandbox's disks back to a snapshot's, in place: same
+                        ID, name, hostname and URLs; everything since the snapshot is
+                        lost (asks first). Default: the snapshot it was created from
+  resize <id-or-name> --disk N [--restart] [--json]
+                        grow or shrink a sandbox's disk (/data, where HOME is) to N
+                        GB, or give it another of the plan's sizes (--vcpus N
+                        --mem-mib M); paid plans. A running sandbox's disk grows
+                        live; a shrink or a new size applies while it is stopped:
+                        --restart stops it, resizes it and starts it again (files
+                        stay, processes do not)
+  auto-suspend <id-or-name> <duration>|0
+                        pause the sandbox once it has been idle (no agent working,
+                        no terminal use, little CPU) that long; 0 turns it off; the
+                        setting stays across pause and resume
+  network <id-or-name> [--block-outbound | --allow-domain D ... --allow-cidr C ... | --open-outbound] [--json]
+                        show where the sandbox may connect to, or with a flag set it:
+                        nothing (--block-outbound), only the listed domains and address
+                        ranges, or anywhere again (--open-outbound). In force at once on
+                        a running sandbox; SSH, exec and published ports are not affected
+  max-run <id-or-name> <minutes>
+                        pause after N running minutes, even during activity; -1 is
+                        unlimited, 0 pauses immediately. Free tier: set by the service,
+                        each run starts at 120 minutes and grows with use up to 480.
+                        The first idle or runtime limit reached pauses the sandbox.
+                        Runtime pauses block all waking during cooldown (default 5-20m;
+                        free plan back to back: 60-75m, then 120-135m; instabox.sh/docs/idle-suspend).
+                        Pro and higher plans have no runtime cooldown.
+                        Both timers restart after a pause and resume.
+  wait <id-or-name> [--json]
+                        wait for a sandbox queued for a GPU to run, printing its
+                        place in line; Ctrl-C stops watching and leaves it queued
+  wake <id-or-name>     resume a sandbox that paused itself and wait
+                        until it runs (up to 45s); a sandbox you paused or stopped
+                        stays so (use resume/start)
+  usage [--json]        your sandbox and snapshot counts, storage and limits
+  disk <id-or-name> [--json]
+                        how full a running sandbox's /data (the disk; resize --disk
+                        grows it) and / (the root filesystem) are; ok below 80%, high
+                        from 80, critical from 90, full at 100. exec warns from 90%
+                        and when a command fails with No space left on device
+  metrics <id-or-name> [--since 1h] [--json]
+                        a sandbox's CPU, memory, GPU and GPU memory (GPU
+                        sandboxes), network and disk I/O, recorded every 30s
+                        (--since: how far back, up to 24h). Never wakes the
+                        sandbox
+  logs <id-or-name> [--tail N] [-f] [--json]
+                        a sandbox's console log (kernel and systemd boot messages)
+                        and its recent operations with their errors, in any state;
+                        -f follows it. Never wakes the sandbox
+
+GPU queue (paid plans; a GPU create or start can wait for a GPU instead of failing with no_capacity):
+  create --name N --gpu TYPE[:COUNT] --queue [--queue-timeout D] [--no-wait]
+  start <id-or-name> --queue [--queue-timeout D] [--no-wait]
+                        with no GPU of the type free, the sandbox waits in line,
+                        stopped and holding no GPU, until one frees up (--queue-timeout:
+                        1m-24h, default 1h); the CLI prints its place in line until it
+                        runs. Past the wait a create's sandbox is deleted and a start's
+                        stays stopped with its disks. Without --queue, while a type has
+                        a line, a create or start of it fails at once with no_capacity
+  gpu queue [--state S] [--org O] [--json]
+                        your GPU requests waiting in line: ID, sandbox, GPU, place in
+                        line, time waited, time left (--state: ended ones too, or all)
+  gpu queue cancel <ID> [--json]
+                        stop waiting: a create's sandbox is deleted (it has no data yet),
+                        a start's stays stopped with its disks. rm would delete the disks
+
+snapshots (saved copies of a sandbox, shared with its org):
+  snapshot save <sandbox> [--name N] [--description D] [--root-only] [--no-wait] [--restart] [--json]
+                        save a sandbox's installed software and files (--root-only:
+                        leave out /data, where home and the workspace live); a
+                        running sandbox is saved without stopping where the server
+                        allows it (pending until uploaded; --no-wait returns at once);
+                        one that can't be (a GPU sandbox) must be stopped: --restart
+                        stops it, saves it and starts it again
+  snapshot import IMAGE --name N [--description D] [--template T] [--no-entrypoint] [--no-verify]
+                  [--keep-builder] [--registry-username U [--registry-password-stdin]] [--timeout D] [--json]
+                        build a snapshot from a Docker/OCI image (a throwaway sandbox
+                        pulls it and lays its filesystem over its own, restarts to
+                        check it boots, is saved --root-only and deleted); then
+                        create --snapshot N gives sandboxes from that image
+  snapshot ls [--json]  list your snapshots (SIZE: the vCPUs and memory a sandbox
+                        from it gets, "any" for an older one;
+                        DISK SIZE: the saved disks' full size, not the storage they use)
+  snapshot files <id-or-name> [PATH] [--json]
+                        list a directory of a snapshot (outside /data), or print a
+                        text file
+  snapshot rm <id-or-name> [--yes]
+  ("image" and create --image still work as deprecated names of "snapshot" and --snapshot)
+  fork <sandbox> [--name N] [--count N] [--vcpus N --mem-mib M] [--keep-snapshot] [--json]
+       [--delete-after D] [--auto-suspend 10m|0] [--max-run-minutes N] [--meta K=V ...]
+       [--block-outbound | --allow-domain D ... --allow-cidr C ...]
+                        copy a sandbox's disks into --count (1-5, default 1) new
+                        sandboxes on its host, in seconds; memory and processes are
+                        not copied, the copies boot fresh. Copies keep the source's
+                        delete time, idle pause, max-run and metadata unless the
+                        flags say otherwise. Where the server cannot,
+                        it falls back to snapshot plus create: slower, any host, no
+                        env vars ("clone" works too)
+
+workspaces (sandboxes, snapshots and storage belong to your personal org or a workspace;
+`instabox workspace help` for more; "org" works too):
+  workspace ls | get <ws> | members <ws>   your orgs, one's plan and usage, its members
+  workspace create <name> [--plan free|pro|builder|team]   a new workspace, once its Checkout completes
+  workspace invite <ws>     a single-use invite code; workspace join <code> to join
+  workspace rename | role | rm-member | leave | invites | revoke-invite
+
+secrets (org-owned values; `instabox secrets help` for more):
+  secrets set NAME [--org O] --host HOST [--host HOST ...] [--ai PROVIDER]
+                        value from stdin or a hidden prompt, sent only to the hosts;
+                        --ai anthropic|openai|gemini|openrouter adds the provider's API host
+  secrets import FILE [--org O] --host HOST [--host HOST ...] [--ai PROVIDER]
+                        atomically save a .env file (- for stdin)
+  secrets ls [--org O] [--json]    list metadata (never values)
+  secrets rm NAME [--org O] [--yes]
+  secrets show <sandbox> [--json] selection and proxy status
+  secrets select <sandbox> --secrets all|NAME,NAME|none
+  secrets push <sandbox> [--json] refresh the selection now
+  The sandbox gets a placeholder; the outbound proxy swaps in the real value in
+  HTTPS request headers to the Secret's hosts. Select Secrets with create
+  --secrets or secrets select; without it, the sandbox keeps existing Vault
+  delivery only. Org: --org, else your default workspace
+  (workspace use), else your personal org; an API key uses its own org.
+
+webhooks (signed POSTs on sandbox and snapshot lifecycle events; `instabox webhooks help` for more):
+  webhooks create URL [--event TYPE ...] [--org O]   prints the signing secret once
+  webhooks ls | get | update | rm | rotate | test | deliveries | retry | events
+  Events: sandbox.started (ready), sandbox.stopped, sandbox.suspended,
+  sandbox.error, sandbox.deleted, ... Signed in, or with an API key of the org.
+
+ci (GitHub Actions jobs on a fresh box each: runs-on: instabox-medium; `instabox ci help` for more):
+  ci [--org O] [--json]            recent jobs: size, state, wait and run time, why one waits or was refused
+
+Vault (legacy, to be retired: save new credentials with secrets, above;
+these commands remain for existing items; signed-in account):
+  vault set NAME                   read value from stdin or hidden prompt
+  vault set-file PATH --from FILE   save a file for sandbox delivery
+  vault import FILE                atomically import .env variables
+  vault ls [--json]                 list metadata (never values)
+  vault rm NAME [--yes]            remove an item
+  vault show|push <sandbox>         inspect or refresh delivery
+  vault export NAME --out FILE      recover a retained legacy item
+
+ssh:
+  ssh <id-or-name> [-- ssh args or command]
+  mosh <id-or-name> [-- command]
+                            like ssh, with mosh (needs mosh installed): the session
+                            survives sleep, network changes and packet loss
+  port-forward <id-or-name> [LOCAL:]REMOTE [...] [--remote R [--local L]] [--address A]
+                            forward local ports to the sandbox over SSH until Ctrl-C
+                            (private to you, any TCP service; port publish gives an HTTPS URL)
+  ssh-config <id-or-name>   print a ~/.ssh/config Host block
+  ssh-cert <id-or-name>     refresh the SSH certificate only
+  ssh-token <id-or-name> [--ttl 7d] [--mosh] [--background] [--json]
+                            print a plain ssh (or, with --mosh, mosh) command for any
+                            terminal (no CLI or key needed; --ttl 1h to 30d or never, default 7d;
+                            --background: only for cmux, Orca or Paseo; where instabox applies
+                            background tokens, it never wakes the sandbox, and the command says so)
+  ssh-token --revoke <id-or-name>   revoke the sandbox's ssh commands
+  exec <id-or-name> [--cwd D] [--env K=V ...] [--timeout S] [--stdin] [--stream] [--json] -- <cmd...>
+                            run a command (bash -lc, as the sandbox's user) without an SSH client;
+                            prints its stdout and stderr and exits with its exit code;
+                            one argument is a shell string ('a | b'), several run as that exact argv
+                            (--json: one object {stdout, stderr, exitCode, signal,
+                            timedOut, truncated, invalidUtf8, durationMs}; the exit code is still the command's);
+                            output is UTF-8 text, at most 1 MiB per stream (--stream: no cap; a cut is
+                            noted on stderr); when the command exits 0 but its output was binary (not
+                            UTF-8), exec says so and exits 65; copy files with pull or cp, not exec cat
+  exec --background <id-or-name> [--cwd D] [--env K=V ...] [--json] -- <cmd...>
+                            start a command detached in the sandbox (no time limit) and print its job ID
+  jobs ls|logs|wait|kill <id-or-name> [<job>]
+                            list background jobs, print or follow (-f) a job's output, wait for it,
+                            or kill its process group (a CLI feature over exec)
+  agent prompt|events|steer|interrupt|ls <id-or-name> [flags] [<text...>]
+                            drive a coding agent (claude, codex) in the sandbox: start a turn as a
+                            background job, follow its JSONL events, steer or interrupt it, list
+                            conversations (a CLI feature over exec)
+  run [--template T | --from SNAPSHOT] [--name N] [--push DIR] [--cwd D] [-e K=V ...] [--timeout 60s] [--keep] [--fail-fast] [--setup-file PATH|-] [--devcontainer [PATH|DIR]] [--json] -- <cmd...>
+                            one-shot: create a sandbox (--push: upload DIR's unignored files
+                            into the working directory), run the command in it, delete
+                            the sandbox (also on error or Ctrl-C) and exit with the
+                            command's exit code (124: timed out; --timeout at most 10m;
+                            run's own failures: 75 --fail-fast and no host has room, 125
+                            API, network, create, upload or cleanup error, 130 interrupted).
+                            One argument is a shell string, several an exact argv. A
+                            sandbox left behind by a killed CLI is deleted by the server
+                            at its deleteAt, 5 minutes after its timeout (10 with --push);
+                            --keep keeps it and prints its name to stderr
+  ps <id-or-name> [--all] [--json]
+                            list the sandbox's processes (pid, ppid, user, CPU and memory %,
+                            elapsed, command); --all adds kernel threads and ps's own; a stopped
+                            or paused sandbox shows the list read just before it stopped
+  history <id-or-name> [--limit N] [--json]
+                            list the commands run in the sandbox through exec, newest first
+                            (ID, start, duration, exit code), stopped sandboxes too
+  output <id-or-name> [<command-id>] [--json]
+                            print the stored output of a past command (default: the last one)
+                            and exit with its exit code
+  files <id-or-name> [PATH] [--json]
+                            list a directory of a running sandbox or print a text file
+                            (live, as root)
+  push <id-or-name> LOCAL [REMOTE] [-p] [--all]
+                            copy a file or directory into a sandbox (default: its HOME);
+                            files stream up to 5 GiB; in a git repo, only tracked files (--all: untracked too)
+  pull <id-or-name> REMOTE [LOCAL]
+                            copy a file or directory out of a sandbox (default: here)
+  cp [-r] [-p] [--all] SRC DST
+                            scp-style copy; one side is SANDBOX:PATH (cp ./x dev:/tmp/x, cp dev:/tmp/x .)
+  export <sandbox-or-snapshot> [--org ORG] [-o FILE] [--json]
+                            download the /data of a disabled workspace's sandbox or snapshot
+                            as a .tar.gz, until its data is deleted (no sandbox starts)
+
+ports (an HTTPS URL for an HTTP service in a sandbox, public or private):
+  port publish <sandbox> <port> [--name NAME] [--private|--public] [--rotate-token] [--tcp] [--json]
+                            publish a port until you unpublish it; publishing it
+                            again keeps its URL; the URL answers only while the
+                            sandbox runs. --private: only the printed link (its
+                            _token) reaches it; --rotate-token: a new link;
+                            --tcp publishes a raw TCP service (Postgres, Redis,
+                            ...) at a TLS address routed by SNI, where the
+                            server enables it (always public)
+  port ls [<sandbox>] [--json]   list published ports of one or all sandboxes
+  port unpublish <sandbox> <port>   remove the URL and close its connections
+  port setup <sandbox>      install the sandbox-local instabox-port command
+
+orca:
+  orca connect <id-or-name> [--scope runtime|mobile]
+                            print a one-time Orca runtime connection (JSON)
+
+computer-use (drive a sandbox's desktop from an agent on this computer):
+  computer-use mcp <id-or-name>
+                            the sandbox's computer-use MCP server over stdio, for an
+                            MCP client: claude mcp add box -- instabox computer-use mcp dev
+  computer-use tools <id-or-name> [--json]
+                            list its tools
+  computer-use call <id-or-name> <tool> ['{"arg":...}'|-] [--out FILE] [--json]
+                            call one tool; --out saves the first image of the result
+
+mcp (MCP tools for Claude Code, Cursor, Codex, OpenCode and Antigravity; `instabox mcp help` for more):
+  mcp init <client> [--hosted] [--project]
+                            write the client's MCP config; client: claude, cursor,
+                            codex, opencode or antigravity
+  mcp start                 stdio MCP server with this CLI's sign-in or INSTABOX_API_KEY
+
+feedback (a problem with instabox itself, sent to the instabox team):
+  feedback --type T --component C --title TEXT --detail TEXT [--json]
+                            T: bug, feature-request, friction, other; C: cli, api,
+                            sandbox, dashboard, skills, docs, other
+                            (`instabox feedback --help` lists every flag)
+
+help: `instabox help <command>`, `instabox <command> --help` or -h show a command's usage,
+flags, environment and examples (groups too: `instabox snapshot save --help`).
+
+output:
+  --json                    on every command (see each command's -h); -o json, --output
+                            json and --format json are the same, -o table turns it off.
+                            ssh, mosh and port-forward are interactive: they refuse it
+                            with the error code json_unsupported (use exec --json)
+  Errors: whenever a command prints JSON, a failure prints
+  {"error":{"code","message",...}} on stdout, one line "instabox: error CODE: MESSAGE"
+  on stderr, and exits non-zero (2 for usage errors, code usage); API errors keep the
+  server's code, status, requestId and retryable (when true).
+  When stdout is not a terminal (a pipe or a file), list and status commands print JSON
+  without --json: ls, get, templates, usage, snapshot ls, port ls, keys ls, secrets ls,
+  vault ls and workspace ls, get, members and invites. INSTABOX_NO_AUTO_JSON=1
+  or --output table keeps the table. Other commands (exec, ssh, files, create, ...)
+  print the same output piped or not.
+
+the CLI itself:
+  version                   print the CLI version
+  update                    replace this CLI with the latest version of the instabox
+                            npm package, the one install.sh and npx instabox install
+                            (self-update works too); says "already up to date" when
+                            it is. Once a day the CLI checks the registry's latest;
+                            while it is newer, every command ends with one stderr
+                            line: "instabox X is outdated (latest Y): run instabox
+                            update" (INSTABOX_NO_UPDATE_CHECK=1 turns it off)
+  completion bash|zsh|fish|powershell
+                            print a script that tab-completes commands, flags and
+                            sandbox names (`instabox completion help` shows how to load it)
+
+global flags (also accepted after the command):
+  --server URL              API server (env INSTABOX_SERVER or INSTABOX_API_URL, default https://api.instabox.sh)
+  --ca-cert FILE            extra CA certificate for the server (env INSTABOX_CA_CERT)
+  --insecure-skip-verify    do not verify the server certificate (development only)
+  --quiet                   no advisory notices on stderr: the outdated-CLI notice and
+                            disk space warnings (env INSTABOX_QUIET=1). Errors still print
+  --version                 print the CLI version (or: instabox version)
+
+exit codes: 0 success, 1 any other error, 2 usage, 3 auth (not signed in, a bad or
+expired key, no permission), 4 not found, 5 quota or plan limit, 6 create
+--ready-timeout passed (create_timeout; --json deleted says if the sandbox went), 75 retryable (no
+capacity, a server error: try again later; from restart on a sandbox restarting by
+itself, nothing to do: do not run restart again). exec, run, ssh, jobs wait and output
+exit with their command's own code instead. --json errors exit the same way.
+
+telemetry: the CLI sends the command and flag names it ran and their outcome (never
+arguments or values) to the instabox team; INSTABOX_NO_TELEMETRY=1 or DO_NOT_TRACK=1
+turns it off.

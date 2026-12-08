@@ -1,0 +1,28 @@
+Usage: instabox snapshot save <sandbox> [--name N] [flags]
+
+Save a sandbox's installed software and files as snapshot N: 1-128 letters, digits, '.', '_' or
+'-', starting with a letter or digit and not with sn_ or im_ (default: the sandbox's name and
+the local time, as dev-20261122-2301). A running sandbox is saved without stopping where the
+server allows it (pending until uploaded; --no-wait returns at once). A running sandbox whose
+host can't save it live (a GPU sandbox) is refused until it is stopped: --restart stops it,
+saves it, waits for the save and starts it again (also when the save fails), one line on stderr
+per step. Files stay; running processes end. --restart never stops a sandbox the server saves
+live, and a stopped one stays stopped.
+
+Flags:
+  --description string   description
+  --json                 print JSON
+  --name string          snapshot name: 1-128 letters, digits, '.', '_' or '-', starting with a letter or digit and not with sn_ or im_ (default: <sandbox>-<YYYYMMDD-HHMM>, local time)
+  --no-wait              return while the snapshot is still pending: a running sandbox's is uploading, and any is being prepared to start fast
+  --output json          json (same as --json; -o and --format work too) or table (no JSON, even when piped)
+  --restart              when the sandbox can't be saved while it runs (a GPU sandbox), stop it, save it, then start it again, also when the save fails; files stay, running processes don't. A sandbox the server saves live is not stopped
+  --root-only            leave out /data (home and the workspace)
+
+Environment:
+  INSTABOX_API_KEY   an API key (ibk_...) to use instead of the signed-in account
+  INSTABOX_API_URL   the API server (or INSTABOX_SERVER; default https://api.instabox.sh)
+
+Examples:
+  instabox snapshot save dev --name base
+  instabox snapshot save dev --name sys --root-only --no-wait
+  instabox snapshot save gpu-box --name base --restart

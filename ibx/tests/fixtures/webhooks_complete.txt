@@ -1,0 +1,10 @@
+create
+ls
+get
+update
+rm
+rotate
+test
+deliveries
+retry
+events

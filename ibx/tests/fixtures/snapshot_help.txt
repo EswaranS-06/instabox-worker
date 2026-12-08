@@ -1,0 +1,20 @@
+Usage: instabox snapshot <command> [flags] [args]
+
+Saved copies of a sandbox, shared with its org ("image" is a deprecated name).
+
+Commands:
+  save <sandbox> [--name N]   save a sandbox's installed software and files
+  import IMAGE --name N       build a snapshot from a Docker/OCI image
+  ls                          list your snapshots
+  files <id-or-name> [PATH]   list a directory of a snapshot, or print a text file
+  rm <id-or-name>             delete a snapshot
+
+Run "instabox snapshot <command> --help" for a command's flags and examples.
+
+Environment:
+  INSTABOX_API_KEY   an API key (ibk_...) to use instead of the signed-in account
+  INSTABOX_API_URL   the API server (or INSTABOX_SERVER; default https://api.instabox.sh)
+
+Examples:
+  instabox snapshot save dev --name base
+  instabox create --name dev2 --snapshot base

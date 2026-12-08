@@ -1,0 +1,29 @@
+Usage: instabox exec <id-or-name> [flags] -- <cmd...>
+
+Run a command (bash -lc, as the sandbox's user) without an SSH client; prints its stdout and
+stderr and exits with its exit code. It returns when the command exits, also when it left a process
+running in the background; redirect that process's stdout and stderr to a file (>log 2>&1), since
+its later writes to exec's output fail with a broken pipe. Without --stdin, input piped to exec is
+refused (exit 2), also with --background, which takes no input; input that arrives after exec
+starts isn't detected, so pass --stdin when you pipe.
+
+Flags:
+  --background         start the command detached and print its job ID (instabox jobs ls/logs/wait/kill; with --json: {jobId, pid})
+  --cwd string         working directory (default: HOME, /data/home)
+  --env value          K=V environment variable (repeatable)
+  --json               print one JSON object (stdout, stderr, exitCode, signal, timedOut, truncated, invalidUtf8, oomKilled, oomKill, durationMs; oomKilled: the kernel OOM killer killed one of the command's processes, oomKill: which) instead of the output; the exit code is the command's, or 65 when it exited 0 but the output was binary (not UTF-8)
+  --output json        json (same as --json; -o and --format work too) or table (no JSON, even when piped)
+  --secret-env value   VAR=SECRET or SECRET: export a direct Secret's real value for this command only (repeatable); it is not written into the sandbox
+  --stdin              send standard input to the command (any size up to 5 GiB; past 1 MiB or binary, it is uploaded to the sandbox first); without it, input piped to exec is refused (exit 2), and --stdin=false leaves it unread
+  --stream             print the output as the command writes it, not when it ends (with --json: one JSON object per line, {type: stdout or stderr, data}, then {type: exit, exitCode, ...})
+  --timeout seconds    seconds before the command is killed (default 60, max 600)
+
+Environment:
+  INSTABOX_API_KEY   an API key (ibk_...) to use instead of the signed-in account
+  INSTABOX_API_URL   the API server (or INSTABOX_SERVER; default https://api.instabox.sh)
+
+Examples:
+  instabox exec dev -- ls -la
+  echo hi | instabox exec dev --stdin --cwd /tmp -- cat
+  instabox exec dev -- 'nohup python3 -m http.server 8000 >server.log 2>&1 &'
+  instabox exec --background dev -- npm run build

@@ -1,0 +1,27 @@
+Usage: instabox usage [flags]
+
+Show your sandbox and snapshot counts, storage and limits, this month's cost in USD and your credit balance.
+Cost is what the hourly rating priced this calendar month (UTC) so far: running time by size, allocated
+disk and egress (free sandboxes are never billed). --json prints it under cost, the same
+figures as GET /v1/orgs/{id} usage. How it is computed: instabox.sh/docs/billing.md
+Limits (--json: limits): maxMachines, sandboxes in any state; maxSnapshots (and its old name maxImages),
+saved snapshots; maxStoredGiB, the /data allocated to your sandboxes, in GiB. A 0 means unlimited when
+the limit's name is in limits.unlimited (the table says unlimited); any other 0 is a real limit: none
+allowed. Also: machineSpec(s), the sizes you may create; vault, the Vault limits.
+It is about your personal org (a workspace key: its workspace) unless --org (or --workspace) names another
+workspace you belong to; the table's Workspace row and --json's org ({id, name, tier, kind}) say which.
+
+Flags:
+  --json          print JSON
+  --org string    a workspace (ID or name) whose usage and limits to show (default: the default workspace, else your personal org)
+  --output json   json (same as --json; -o and --format work too) or table (no JSON, even when piped)
+
+Environment:
+  INSTABOX_API_KEY   an API key (ibk_...) to use instead of the signed-in account
+  INSTABOX_API_URL   the API server (or INSTABOX_SERVER; default https://api.instabox.sh)
+
+Examples:
+  instabox usage
+  instabox usage --json
+  instabox usage --org acme
+  instabox usage --json | jq .limits
