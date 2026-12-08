@@ -827,7 +827,7 @@ esac
         let cmd_script = format!(
             r#"@echo off
 setlocal enabledelayedexpansion
->> "{log}" echo KEY=%INSTABOX_API_KEY% ARGS=%*
+>> "{log}" echo ARGV=%* ^| KEY=%INSTABOX_API_KEY% ^| TELEMETRY=%INSTABOX_NO_TELEMETRY% ^| NO_UPDATE=%INSTABOX_NO_UPDATE_CHECK%
 if "%1"=="--quiet" shift
 if "%1"=="--version" (
   echo instabox 0.8.499-fake

@@ -198,8 +198,8 @@ function Invoke-Native([scriptblock]$Command) {
     $prev = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {
-        & $Command
-        return $LASTEXITCODE
+        & $Command | Out-Host
+        return [int]$LASTEXITCODE
     } finally {
         $ErrorActionPreference = $prev
     }
