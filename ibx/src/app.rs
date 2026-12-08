@@ -2869,7 +2869,7 @@ fn complete_filesystem_paths(prefix: &str) -> Vec<String> {
         (Path::new(".").to_path_buf(), String::new())
     } else {
         let p = Path::new(raw);
-        if raw.ends_with('/') {
+        if raw.ends_with('/') || raw.ends_with('\\') {
             (p.to_path_buf(), String::new())
         } else {
             (
