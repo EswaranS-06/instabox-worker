@@ -22,7 +22,13 @@ Fast terminal UI front-end for the official `instabox` CLI, multi-account API ke
 
 ## Build and Install
 
-From `ibx/`:
+Quick setup on Linux (checks `curl`/`cc`, installs Rust and `instabox` CLI if missing, prepares `~/.config/ibx`, installs `ibx`, and runs `ibx doctor`):
+
+```bash
+./setup.sh
+```
+
+Or build manually from `ibx/`:
 
 ```bash
 cargo build --release
