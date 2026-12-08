@@ -1,6 +1,6 @@
 # instabox-worker
 
-Cloudflare Worker (`src/index.js`) that relays InstaBox webhooks to Slack and controls InstaBox machines from Slack buttons and slash commands (`/menu`, `/ssh`, `/mstatus`, `/start`, `/stop`, `/resume`, `/wake`, `/note`, `/machines`, `/snap`, `/create`).
+Cloudflare Worker (`src/index.js`) that relays InstaBox webhooks to Slack and controls InstaBox machines from Slack buttons and slash commands (`/menu`, `/ssh`, `/mstatus`, `/start`, `/stop`, `/resume`, `/wake`, `/note`, `/machines`, `/snap`, `/create`, `/add`).
 
 ## API Key Scopes
 
@@ -9,6 +9,16 @@ Cloudflare Worker (`src/index.js`) that relays InstaBox webhooks to Slack and co
 - `/snap` (list / save / delete): `images:read`, `images:write`, `images:delete`, plus `machines:read` (for live machine & usage check)
 - `/create` (create machine): `machines:write`, `machines:read` (plus `images:read` when creating from a snapshot)
 - `/delete` (delete machine): `machines:delete`, `machines:read`
+- `/add` (onboard or rotate an account from Slack):
+  - Minimum to verify & sync machines: `machines:read` (or `images:read` for `/v1/usage`; `/v1/me` and `/v1/orgs` accept any scoped key)
+  - Auto-create & test org webhook: `machines:write` on an org owner or admin key (workspace keys are admins of their workspace; personal keys work on their personal org). If missing, the account is still saved and manual webhook steps are shown.
+  - Recommended scoped key for full Worker functionality: `machines:read`, `machines:write`, `machines:delete`, `images:read`, `images:write`, `images:delete`
+
+## Security Notes (`/add` & Logging)
+
+- Keys submitted through `/add` are sent over Slack TLS to `/slack` (verified with `SLACK_SIGNING_SECRET`, `SLACK_ALLOWED_USERS`, and `SLACK_ALLOWED_CHANNEL`), immediately encrypted with AES-256-GCM (`ENCRYPTION_KEY`) before saving to D1 `accounts`, and never posted to the Slack channel.
+- Multi-step `/add` modals (ambiguous org picker, key-rotation confirm) store credentials in `private_metadata` **only** as AES-GCM ciphertext, never plaintext.
+- Worker logging scrubs `/ibk_[A-Za-z0-9_-]+/` and `/whsec_[A-Za-z0-9+/=_-]+/`, `/slack` request bodies are never logged, and `actions_log` stores no secrets or key fragments.
 
 Per-account InstaBox API keys and webhook signing secrets are stored encrypted (AES-256-GCM) in Cloudflare D1 (`DB`), merged with legacy environment variables (`INSTABOX_KEYS`, `ORG_NAMES`, `WHSEC_LIST`) so unmigrated accounts keep working per account until each account is migrated to D1.
 

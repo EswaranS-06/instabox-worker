@@ -53,6 +53,7 @@
  * @property {Record<string, string>} orgNames
  * @property {string[]} whsecs
  * @property {Record<string, string>} whsecByOrg
+ * @property {Record<string, number>} [sortOrders]
  */
 
 /** @typedef {{ waitUntil(promise: Promise<any>): void }} Ctx */
@@ -255,6 +256,22 @@ async function isValidSlackSignature(rawBody, headers, signingSecret) {
 
 // --------------------------- 4. TEXT + CONFIG HELPERS ------------------------
 
+/**
+ * Redacts InstaBox API keys and webhook secrets from log strings.
+ * @param {unknown} value @returns {string}
+ */
+function redactSecrets(value) {
+  return String(value ?? "")
+    .replace(/ibk_[A-Za-z0-9_-]+/g, "ibk_[REDACTED]")
+    .replace(/whsec_[A-Za-z0-9+/=_-]+/g, "whsec_[REDACTED]");
+}
+
+/** @param {...unknown} args */
+const safeLog = (...args) => console.log(...args.map(redactSecrets));
+
+/** @param {...unknown} args */
+const safeError = (...args) => console.error(...args.map(redactSecrets));
+
 /** escape Slack mrkdwn control characters @param {unknown} s */
 const esc = (s) => String(s ?? "-").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 
@@ -355,12 +372,14 @@ async function loadAccounts(env) {
   const orgNames = { ...base.orgNames };
   /** @type {Record<string, string>} */
   const whsecByOrg = { ...base.whsecByOrg };
+  /** @type {Record<string, number>} */
+  const sortOrders = {};
 
   if (env.DB && env.ENCRYPTION_KEY) {
     try {
       const aesKey = await importAesKey(env.ENCRYPTION_KEY, ["decrypt"]);
       const { results } = await env.DB.prepare(
-        "SELECT org_id, label, enabled, api_key_enc, whsec_enc FROM accounts ORDER BY sort_order ASC, label ASC"
+        "SELECT org_id, label, sort_order, enabled, api_key_enc, whsec_enc FROM accounts ORDER BY sort_order ASC, label ASC"
       ).all();
 
       if (Array.isArray(results)) {
@@ -372,17 +391,20 @@ async function loadAccounts(env) {
             delete keys[orgId];
             delete orgNames[orgId];
             delete whsecByOrg[orgId];
+            delete sortOrders[orgId];
             continue;
           }
 
           orgNames[orgId] = String(row.label ?? orgId).trim();
+          const parsedOrder = Number(row.sort_order);
+          sortOrders[orgId] = Number.isFinite(parsedOrder) ? parsedOrder : 100;
 
           if (row.api_key_enc) {
             try {
               const apiKey = (await decryptSecret(row.api_key_enc, aesKey)).trim();
               if (apiKey) keys[orgId] = apiKey;
             } catch {
-              console.error(`failed to decrypt api_key_enc for ${orgId}`);
+              safeError(`failed to decrypt api_key_enc for ${orgId}`);
             }
           }
 
@@ -391,24 +413,24 @@ async function loadAccounts(env) {
               const whsec = (await decryptSecret(row.whsec_enc, aesKey)).trim();
               if (whsec) whsecByOrg[orgId] = whsec;
             } catch {
-              console.error(`failed to decrypt whsec_enc for ${orgId}`);
+              safeError(`failed to decrypt whsec_enc for ${orgId}`);
             }
           }
         }
       }
     } catch (err) {
-      console.error("D1 loadAccounts failed, using env-only data:", String(err));
+      safeError("D1 loadAccounts failed, using env-only data:", String(err));
       accountsCache = { expiresAt: now + ACCOUNTS_CACHE_TTL_MS, data: base };
       return base;
     }
   } else if (env.DB && !env.ENCRYPTION_KEY) {
-    console.error("ENCRYPTION_KEY is not set; using env-only data");
+    safeError("ENCRYPTION_KEY is not set; using env-only data");
     accountsCache = { expiresAt: now + ACCOUNTS_CACHE_TTL_MS, data: base };
     return base;
   }
 
   const whsecs = Array.from(new Set([...base.whsecs, ...Object.values(whsecByOrg)]));
-  const data = { keys, orgNames, whsecs, whsecByOrg };
+  const data = { keys, orgNames, whsecs, whsecByOrg, sortOrders };
   accountsCache = { expiresAt: now + ACCOUNTS_CACHE_TTL_MS, data };
   return data;
 }
@@ -461,7 +483,7 @@ async function upsertMachineOnWebhook(env, { machineId, orgId, name, state = nul
          updated_at = excluded.updated_at`
     ).bind(machineId, orgId, name, now, isStarted ? now : null, now, now, nextState, deletedAt).run();
   } catch (err) {
-    console.error("machine upsert failed:", String(err));
+    safeError("machine upsert failed:", String(err));
   }
 }
 
@@ -477,7 +499,7 @@ async function liveMachineCount(env, orgId) {
     ).bind(orgId).all();
     return Number(results?.[0]?.cnt ?? 0);
   } catch (err) {
-    console.error("liveMachineCount failed:", String(err));
+    safeError("liveMachineCount failed:", String(err));
     return 0;
   }
 }
@@ -549,7 +571,7 @@ async function reconcileOrg(env, orgId, accountsData = null) {
 
     return { ok: true, live: liveIds.length, removed };
   } catch (err) {
-    console.error(`reconcileOrg failed for ${orgId}:`, String(err));
+    safeError(`reconcileOrg failed for ${orgId}:`, String(err));
     return { ok: false, live: 0, removed: 0 };
   }
 }
@@ -574,7 +596,7 @@ async function getNotes(env, ids) {
     }
     return map;
   } catch (err) {
-    console.error("getNotes failed:", String(err));
+    safeError("getNotes failed:", String(err));
     return {};
   }
 }
@@ -882,7 +904,6 @@ const SSH_ONE_HOUR = 3600;
 const SSH_ONE_DAY = 86400;
 const MAX_CARD_CHILDREN = 9;         // container allows 10 child blocks, one is the footer
 const MAX_SNAPSHOT_LINES = 10;
-const MAX_MENU_ACCOUNTS = 10;        // Slack limit for checkbox options
 const MENU_BLOCK_ID = "ib_menu";
 const PICK_ACTION_ID = "ib_pick";
 
@@ -958,14 +979,14 @@ const isSlackResponseUrl = (url) => typeof url === "string" && url.startsWith("h
 /** @param {unknown} url @param {Record<string, unknown>} message */
 async function postToResponseUrl(url, message) {
   if (!isSlackResponseUrl(url)) {
-    console.log("no usable response_url");
+    safeLog("no usable response_url");
     return { ok: false, status: 0 };
   }
   try {
     const res = await fetch(String(url), { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(message) });
     return { ok: res.ok, status: res.status };
   } catch (err) {
-    console.log("response_url failed:", String(err));
+    safeLog("response_url failed:", String(err));
     return { ok: false, status: 0 };
   }
 }
@@ -980,7 +1001,7 @@ async function replyCard(url, visibility, view, base) {
   const head = { response_type: visibility, replace_original: false };
   const sent = await postToResponseUrl(url, { ...head, ...renderContainer(view, `${base}/icon/${view.icon}.png`) });
   if (sent.ok || sent.status !== 400) return;
-  console.log("container rejected by response_url, using classic layout");
+  safeLog("container rejected by response_url, using classic layout");
   await postToResponseUrl(url, { ...head, ...renderClassic(view) });
 }
 
@@ -996,11 +1017,11 @@ function authorize(env, userId, channelId) {
     return `Actions are not configured: missing ${missing.join(" and ")}.`;
   }
   if (!allowedUsers.includes(userId)) {
-    console.log("denied: user not allowed", userId);
+    safeLog("denied: user not allowed", userId);
     return "You are not on the allowed list for machine actions.";
   }
   if (channelId !== allowedChannel) {
-    console.log("denied: channel not allowed", channelId);
+    safeLog("denied: channel not allowed", channelId);
     return "Machine actions only work in the monitoring channel.";
   }
   return null;
@@ -1129,7 +1150,7 @@ async function runCardAction(env, payload, base) {
       if (!res.ok) return replyToSlack(responseUrl, "ephemeral", explainFailure(verb, account, res.status, res.data, res.retryAfter));
       const command = String(res.data?.command ?? "");
       if (!command) return replyToSlack(responseUrl, "ephemeral", `${verb} on ${account} failed: no command in the reply.`);
-      console.log(`ssh token issued: ${machineId} by ${userId}`);
+      safeLog(`ssh token issued: ${machineId} by ${userId}`);
       return deliverSsh(base, {
         responseUrl, ttl: SSH_ONE_HOUR, labels: [account],
         body: [sshItem(account, machineName, command, res.data?.expiresAt, "running")],
@@ -1139,31 +1160,39 @@ async function runCardAction(env, payload, base) {
     const idempotencyKey = `slack-${payload.trigger_id ?? crypto.randomUUID()}-${action}`;
     const result = await callInstabox(env, key, machineId, action, idempotencyKey);
     if (result.ok) {
-      console.log(`action ok: ${action} ${machineId} by ${userId}`);
+      safeLog(`action ok: ${action} ${machineId} by ${userId}`);
       const card = resultView(`${verb} requested`, `${account}  ·  ${machineName}`, ICON_FOR_ACTION[action] ?? "info",
         [noteBlock(`<@${userId}> requested *${verb}* on *${esc(account)}* · \`${safeCode(machineName)}\`. The result will appear as a new card.`)],
         `requested by <@${userId}>`, `<@${userId}> requested ${verb} on ${account}`);
       return replyCard(responseUrl, "in_channel", card, base);
     }
-    console.log(`action failed: ${action} ${machineId} status=${result.status} code=${result.data?.code ?? result.data?.error?.code ?? "-"}`);
+    safeLog(`action failed: ${action} ${machineId} status=${result.status} code=${result.data?.code ?? result.data?.error?.code ?? "-"}`);
     return replyToSlack(responseUrl, "ephemeral", explainFailure(verb, account, result.status, result.data, result.retryAfter));
   } catch (err) {
-    console.log("action error:", String(err));
+    safeLog("action error:", String(err));
     return replyToSlack(responseUrl, "ephemeral", `${verb} on ${account} failed: could not reach InstaBox.`);
   }
 }
 
 // ---- 9b. the /menu control panel (pick accounts, then act) ----
 
-/** accounts that have an API key: CAPS names in ACCOUNT_ORDER
+/** accounts that have an API key, sorted by sort_order (then ACCOUNT_ORDER / label)
  * @param {AccountsData} accountsData @returns {{ orgId: string, label: string }[]} */
 function menuAccounts(accountsData) {
   const accounts = Object.entries(accountsData.keys)
     .filter(([orgId, key]) => key && ORG_ID.test(orgId))
     .map(([orgId]) => ({ orgId, label: accountLabel(accountsData.orgNames, orgId) }));
-  /** @param {string} label */
-  const rank = (label) => { const i = ACCOUNT_ORDER.indexOf(label); return i < 0 ? ACCOUNT_ORDER.length : i; };
-  return accounts.map((a, i) => ({ a, i })).sort((x, y) => rank(x.a.label) - rank(y.a.label) || x.i - y.i).map(({ a }) => a);
+  const sortOrders = accountsData.sortOrders ?? {};
+  /** @param {string} orgId @param {string} label */
+  const rank = (orgId, label) => {
+    if (orgId in sortOrders) return sortOrders[orgId];
+    const i = ACCOUNT_ORDER.indexOf(label);
+    return i < 0 ? 100 : i;
+  };
+  return accounts
+    .map((a, i) => ({ a, i }))
+    .sort((x, y) => rank(x.a.orgId, x.a.label) - rank(y.a.orgId, y.a.label) || x.a.label.localeCompare(y.a.label) || x.i - y.i)
+    .map(({ a }) => a);
 }
 
 /** @param {string} id @param {string} label @param {Record<string, any>} [extra] */
@@ -1181,15 +1210,19 @@ const STOP_CONFIRM = {
   deny: { type: "plain_text", text: "Cancel" },
 };
 
-/** the tick-boxes with the machine names @param {AccountsData} accountsData */
+/** multi-select picker with up to 100 accounts (keeps block_id/action_id for pickedOrgs)
+ * @param {AccountsData} accountsData */
 const accountPicker = (accountsData) => ({
   type: "actions",
   block_id: MENU_BLOCK_ID,
   elements: [
     {
-      type: "checkboxes",
+      type: "multi_static_select",
       action_id: PICK_ACTION_ID,
-      options: menuAccounts(accountsData).slice(0, MAX_MENU_ACCOUNTS).map((a) => ({ text: { type: "plain_text", text: cut(a.label, 75) }, value: a.orgId })),
+      placeholder: { type: "plain_text", text: "Select accounts" },
+      options: menuAccounts(accountsData)
+        .slice(0, MAX_MODAL_OPTIONS)
+        .map((a) => ({ text: { type: "plain_text", text: cut(a.label, MAX_OPTION_TEXT) }, value: a.orgId })),
     },
   ],
 });
@@ -1436,7 +1469,7 @@ async function menuJob(env, account, key, op, userId, triggerId) {
     }
     return fail(`Unknown action ${op}.`);
   } catch (err) {
-    console.log("menu job error:", op, String(err));
+    safeLog("menu job error:", op, String(err));
     return fail(`${verb} on ${label} failed: could not reach InstaBox.`);
   }
 }
@@ -1469,7 +1502,7 @@ async function runMenuAction(env, payload, requestedOp, base) {
   const blocks = results.flatMap((r) => r.blocks);
   const labels = chosen.map((a) => a.label);
   const succeeded = chosen.filter((_, i) => results[i].ok).map((a) => a.label);
-  console.log(`menu ${op} by ${userId}: ${succeeded.length}/${chosen.length} ok`);
+  safeLog(`menu ${op} by ${userId}: ${succeeded.length}/${chosen.length} ok`);
 
   // SSH commands are secrets: shown only to the person who asked
   if (SSH_OPS[op]) {
@@ -1666,7 +1699,7 @@ async function listMachinesForModal(env) {
     ).all();
     return Array.isArray(results) ? results : [];
   } catch (err) {
-    console.error("listMachinesForModal failed:", String(err));
+    safeError("listMachinesForModal failed:", String(err));
     return [];
   }
 }
@@ -1697,7 +1730,7 @@ async function listDeletedOrgPurposes(env) {
     }
     return map;
   } catch (err) {
-    console.error("listDeletedOrgPurposes failed:", String(err));
+    safeError("listDeletedOrgPurposes failed:", String(err));
     return {};
   }
 }
@@ -1808,7 +1841,7 @@ async function handleNoteModalSubmission(env, payload) {
       ).bind(machineId).all();
       row = results?.[0] ?? null;
     } catch (err) {
-      console.error("machine lookup in modal submit failed:", String(err));
+      safeError("machine lookup in modal submit failed:", String(err));
     }
   }
 
@@ -1830,7 +1863,7 @@ async function handleNoteModalSubmission(env, payload) {
        WHERE machine_id = ?`
     ).bind(project || null, purpose, notes || null, userId, now, machineId).run();
   } catch (err) {
-    console.error("save modal note failed:", String(err));
+    safeError("save modal note failed:", String(err));
     return json({ response_action: "errors", errors: { [NOTE_BLOCK_PURPOSE]: "Failed to save note to D1." } });
   }
 
@@ -1988,7 +2021,7 @@ async function logAction(env, { userId, action, orgId = null, machineId = null, 
       detail ? String(detail).slice(0, 500) : null
     ).run();
   } catch (err) {
-    console.error("logAction failed:", String(err));
+    safeError("logAction failed:", String(err));
   }
 }
 
@@ -2396,7 +2429,7 @@ async function handleSnapStep1Submission(env, payload) {
       }),
     });
   } catch (err) {
-    console.error("snap step 1 error:", String(err));
+    safeError("snap step 1 error:", String(err));
     return json({ response_action: "errors", errors: { [SNAP_BLOCK_ACCOUNT]: "Could not reach InstaBox." } });
   }
 }
@@ -2482,7 +2515,7 @@ async function handleSnapSaveSubmission(env, payload) {
       view: buildSnapResultView({ title: "Save snapshot", account, targetName: name, message: msg }),
     });
   } catch (err) {
-    console.error("snap save error:", String(err));
+    safeError("snap save error:", String(err));
     await logAction(env, { userId, action: "snapshot.save", orgId, machineId, target: name, ok: false, detail: "network_error" });
     return json({ response_action: "errors", errors: { [SNAP_BLOCK_NAME]: `Save snapshot on ${account} failed: could not reach InstaBox.` } });
   }
@@ -2580,7 +2613,7 @@ async function handleSnapDeleteSubmission(env, payload) {
       }),
     });
   } catch (err) {
-    console.error("snap delete error:", String(err));
+    safeError("snap delete error:", String(err));
     await logAction(env, { userId, action: "snapshot.delete", orgId, target: typedName, ok: false, detail: "network_error" });
     return json({ response_action: "errors", errors: { [SNAP_BLOCK_CONFIRM]: `Delete snapshot on ${account} failed: could not reach InstaBox.` } });
   }
@@ -2686,7 +2719,7 @@ async function listLiveOrgCounts(env) {
     }
     return counts;
   } catch (err) {
-    console.error("listLiveOrgCounts failed:", String(err));
+    safeError("listLiveOrgCounts failed:", String(err));
     return {};
   }
 }
@@ -2883,7 +2916,7 @@ async function upsertCreatedMachine(env, { machineId, orgId, name, userId }) {
          updated_at = excluded.updated_at`
     ).bind(machineId, orgId, name, now, now, userId, now, "creating").run();
   } catch (err) {
-    console.error("upsertCreatedMachine failed:", String(err));
+    safeError("upsertCreatedMachine failed:", String(err));
   }
 }
 
@@ -2976,7 +3009,7 @@ async function executeCreateMachine(env, { userId, viewId, orgId, account, key, 
       }),
     });
   } catch (err) {
-    console.error("create machine error:", String(err));
+    safeError("create machine error:", String(err));
     await logAction(env, { userId, action: "machine.create", orgId, target, ok: false, detail: "network_error" });
     return json({ response_action: "errors", errors: { [errorBlockId]: `Create machine on ${account} failed: could not reach InstaBox.` } });
   }
@@ -3070,7 +3103,7 @@ async function handleCreateStep1Submission(env, payload) {
       }),
     });
   } catch (err) {
-    console.error("create step 1 snapshot lookup error:", String(err));
+    safeError("create step 1 snapshot lookup error:", String(err));
     return json({ response_action: "errors", errors: { [CREATE_BLOCK_SOURCE]: "Could not reach InstaBox." } });
   }
 }
@@ -3113,6 +3146,901 @@ async function handleCreateSnapSubmission(env, payload) {
     name,
     snapshotId,
     errorBlockId: CREATE_BLOCK_SNAPSHOT,
+  });
+}
+
+const ADD_MODAL_CALLBACK_ID = "ib_add_modal";
+const ADD_PICK_ORG_CALLBACK_ID = "ib_add_pick_org";
+const ADD_CONFIRM_CALLBACK_ID = "ib_add_confirm";
+const ADD_BLOCK_LABEL = "ib_add_label";
+const ADD_BLOCK_KEY = "ib_add_key";
+const ADD_BLOCK_WHSEC = "ib_add_whsec";
+const ADD_BLOCK_CREATE_WH = "ib_add_create_wh";
+const ADD_BLOCK_ORG = "ib_add_org";
+const ACCOUNT_LABEL_RE = /^[A-Za-z0-9 _-]{1,30}$/;
+const API_KEY_RE = /^ibk_[A-Za-z0-9_-]+$/;
+const WHSEC_RE = /^whsec_[A-Za-z0-9+/=_-]+$/;
+const MAX_ACCOUNT_LABEL_LEN = 30;
+const MAX_SECRET_INPUT_LEN = 200;
+const WEBHOOK_EVENTS = [
+  "sandbox.created",
+  "sandbox.started",
+  "sandbox.stopped",
+  "sandbox.suspended",
+  "sandbox.error",
+  "sandbox.deleted",
+  "snapshot.created",
+  "snapshot.failed",
+  "snapshot.deleted",
+];
+
+/**
+ * Validates account label syntax (1-30 chars [A-Za-z0-9 _-]).
+ * @param {unknown} raw @returns {string | null}
+ */
+function validateAccountLabelSyntax(raw) {
+  const label = stripControlSingle(raw);
+  if (!label) return "Account label is required.";
+  if (!ACCOUNT_LABEL_RE.test(label)) {
+    return "Label must be 1-30 chars [A-Za-z0-9 _-].";
+  }
+  return null;
+}
+
+/**
+ * Validates submitted InstaBox API key format (never echoes the key).
+ * @param {unknown} raw @returns {string | null}
+ */
+function validateApiKeyInput(raw) {
+  const key = stripControlSingle(raw);
+  if (!key) return "API key is required.";
+  if (key.length > MAX_SECRET_INPUT_LEN) return `API key must be ${MAX_SECRET_INPUT_LEN} characters or fewer.`;
+  if (!API_KEY_RE.test(key)) return "API key must start with ibk_ and contain no spaces.";
+  return null;
+}
+
+/**
+ * Validates optional submitted webhook secret format (never echoes the secret).
+ * @param {unknown} raw @returns {string | null}
+ */
+function validateWhsecInput(raw) {
+  const whsec = stripControlSingle(raw);
+  if (!whsec) return null;
+  if (whsec.length > MAX_SECRET_INPUT_LEN) return `Webhook secret must be ${MAX_SECRET_INPUT_LEN} characters or fewer.`;
+  if (!WHSEC_RE.test(whsec)) return "Webhook secret must start with whsec_ and contain no spaces.";
+  return null;
+}
+
+/**
+ * Resolves candidate organizations from GET /v1/me, GET /v1/orgs, and GET /v1/usage.
+ * @param {any} meData @param {any} orgsData @param {any} usageData
+ * @returns {{ id: string, name: string, tier: string, kind: string }[]}
+ */
+function resolveOrgCandidates(meData, orgsData, usageData) {
+  const orgsList = Array.isArray(orgsData?.orgs)
+    ? orgsData.orgs.filter((o) => ORG_ID.test(String(o?.id ?? "")))
+    : [];
+  if (typeof meData?.orgId === "string" && ORG_ID.test(meData.orgId)) {
+    const matched = orgsList.find((o) => o.id === meData.orgId);
+    return [{
+      id: meData.orgId,
+      name: String(matched?.name ?? meData.org?.name ?? meData.orgId),
+      tier: String(matched?.tier ?? meData.org?.tier ?? "free"),
+      kind: String(matched?.kind ?? meData.org?.kind ?? "workspace"),
+    }];
+  }
+  if (orgsList.length > 0) {
+    return orgsList.map((o) => ({
+      id: String(o.id),
+      name: String(o.name ?? o.id),
+      tier: String(o.tier ?? "free"),
+      kind: String(o.kind ?? "personal"),
+    }));
+  }
+  if (typeof meData?.org?.id === "string" && ORG_ID.test(meData.org.id)) {
+    return [{
+      id: String(meData.org.id),
+      name: String(meData.org.name ?? meData.org.id),
+      tier: String(meData.org.tier ?? "free"),
+      kind: String(meData.org.kind ?? "personal"),
+    }];
+  }
+  if (typeof usageData?.org?.id === "string" && ORG_ID.test(usageData.org.id)) {
+    return [{
+      id: String(usageData.org.id),
+      name: String(usageData.org.name ?? usageData.org.id),
+      tier: String(usageData.org.tier ?? "free"),
+      kind: String(usageData.org.kind ?? "personal"),
+    }];
+  }
+  return [];
+}
+
+/**
+ * Formats combined machine + snapshot usage string for /add result views.
+ * @param {any} usage @returns {string}
+ */
+function formatAddUsageSummary(usage) {
+  if (!usage || typeof usage !== "object") return "machines ?/1, snapshots ?/5";
+  const m = formatMachineUsage(usage);
+  const s = formatSnapUsage(usage);
+  const mPart = m.unlimited ? `${m.used} (unlimited)` : (m.used === null ? "?/1" : `${m.used}/${m.max}`);
+  const sPart = s.unlimited ? `${s.used} (unlimited)` : (s.used === null ? "?/5" : `${s.used}/${s.max}`);
+  return `machines ${mPart}, snapshots ${sPart}`;
+}
+
+/**
+ * Pure builder for /add Modal 1. private_metadata carries channel_id only.
+ * @param {{ channelId: string }} opts
+ */
+function buildAddModal({ channelId }) {
+  const createOpt = { text: { type: "plain_text", text: "Create the webhook for me" }, value: "create" };
+  return {
+    type: "modal",
+    callback_id: ADD_MODAL_CALLBACK_ID,
+    title: { type: "plain_text", text: "Add InstaBox account" },
+    submit: { type: "plain_text", text: "Verify & Add" },
+    close: { type: "plain_text", text: "Cancel" },
+    private_metadata: cut(JSON.stringify({ channel_id: String(channelId ?? "") }), MAX_PRIVATE_METADATA),
+    blocks: [
+      {
+        type: "context",
+        elements: [
+          {
+            type: "mrkdwn",
+            text: "The key is sent through Slack. Use a scoped key. It is not posted in the channel.",
+          },
+        ],
+      },
+      {
+        type: "input",
+        block_id: ADD_BLOCK_LABEL,
+        label: { type: "plain_text", text: "Account label" },
+        hint: { type: "plain_text", text: "1-30 chars [A-Za-z0-9 _-], unique across accounts." },
+        element: {
+          type: "plain_text_input",
+          action_id: "label",
+          placeholder: { type: "plain_text", text: "e.g. E27" },
+          max_length: MAX_ACCOUNT_LABEL_LEN,
+        },
+      },
+      {
+        type: "input",
+        block_id: ADD_BLOCK_KEY,
+        label: { type: "plain_text", text: "InstaBox API key" },
+        element: {
+          type: "plain_text_input",
+          action_id: "api_key",
+          placeholder: { type: "plain_text", text: "ibk_..." },
+          max_length: MAX_SECRET_INPUT_LEN,
+        },
+      },
+      {
+        type: "input",
+        block_id: ADD_BLOCK_WHSEC,
+        optional: true,
+        label: { type: "plain_text", text: "Webhook secret" },
+        hint: { type: "plain_text", text: "Optional (whsec_...). Leave blank to auto-create." },
+        element: {
+          type: "plain_text_input",
+          action_id: "whsec",
+          placeholder: { type: "plain_text", text: "whsec_... (optional)" },
+          max_length: MAX_SECRET_INPUT_LEN,
+        },
+      },
+      {
+        type: "input",
+        block_id: ADD_BLOCK_CREATE_WH,
+        optional: true,
+        label: { type: "plain_text", text: "Webhook setup" },
+        element: {
+          type: "checkboxes",
+          action_id: "create_webhook",
+          initial_options: [createOpt],
+          options: [createOpt],
+        },
+      },
+    ],
+  };
+}
+
+/**
+ * Pure builder for /add ambiguous-org picker modal. Carries encrypted secrets only.
+ * @param {{ channelId: string, label: string, candidates: { id: string, name: string, tier: string, kind: string }[], keyEnc: string, whsecEnc: string | null, createWebhook: boolean, usageSummary: string, webhooksEnabled?: boolean }} opts
+ */
+function buildAddPickOrgModal({ channelId, label, candidates, keyEnc, whsecEnc, createWebhook, usageSummary, webhooksEnabled = true }) {
+  const private_metadata = cut(
+    JSON.stringify({
+      channel_id: String(channelId ?? ""),
+      label,
+      create_webhook: Boolean(createWebhook),
+      key_enc: keyEnc,
+      whsec_enc: whsecEnc,
+      usage_summary: usageSummary,
+      webhooks_enabled: webhooksEnabled,
+    }),
+    MAX_PRIVATE_METADATA
+  );
+  const options = (candidates ?? []).slice(0, MAX_MODAL_OPTIONS).map((o) => ({
+    text: { type: "plain_text", text: cut(`${o.name || o.id} (${o.id}) · ${o.tier || "free"}`, MAX_OPTION_TEXT) },
+    value: o.id,
+  }));
+  return {
+    type: "modal",
+    callback_id: ADD_PICK_ORG_CALLBACK_ID,
+    title: { type: "plain_text", text: "Choose organization" },
+    submit: { type: "plain_text", text: "Continue" },
+    close: { type: "plain_text", text: "Cancel" },
+    private_metadata,
+    blocks: [
+      {
+        type: "section",
+        text: {
+          type: "mrkdwn",
+          text: cut(`Multiple organizations found for *${esc(label)}*. Pick which organization to connect:`, MAX_TEXT),
+        },
+      },
+      {
+        type: "input",
+        block_id: ADD_BLOCK_ORG,
+        label: { type: "plain_text", text: "Organization" },
+        element: {
+          type: "static_select",
+          action_id: "org_id",
+          placeholder: { type: "plain_text", text: "Select an organization" },
+          options,
+        },
+      },
+    ],
+  };
+}
+
+/**
+ * Pure builder for /add key-rotation confirmation modal when org_id already exists.
+ * Carries encrypted secrets only.
+ * @param {{ channelId: string, orgId: string, existingLabel: string, nextLabel: string, keyEnc: string, whsecEnc: string | null, createWebhook: boolean, usageSummary: string, webhooksEnabled?: boolean }} opts
+ */
+function buildAddConfirmReplaceModal({ channelId, orgId, existingLabel, nextLabel, keyEnc, whsecEnc, createWebhook, usageSummary, webhooksEnabled = true }) {
+  const private_metadata = cut(
+    JSON.stringify({
+      channel_id: String(channelId ?? ""),
+      org_id: orgId,
+      existing_label: existingLabel,
+      create_webhook: Boolean(createWebhook),
+      key_enc: keyEnc,
+      whsec_enc: whsecEnc,
+      usage_summary: usageSummary,
+      webhooks_enabled: webhooksEnabled,
+    }),
+    MAX_PRIVATE_METADATA
+  );
+  const whNote = whsecEnc
+    ? "The new webhook secret you pasted will replace the stored one."
+    : (createWebhook
+      ? "A new webhook will be created and its secret stored."
+      : "The existing stored webhook secret will be kept.");
+  return {
+    type: "modal",
+    callback_id: ADD_CONFIRM_CALLBACK_ID,
+    title: { type: "plain_text", text: "Replace API key?" },
+    submit: { type: "plain_text", text: "Replace key" },
+    close: { type: "plain_text", text: "Cancel" },
+    private_metadata,
+    blocks: [
+      {
+        type: "section",
+        text: {
+          type: "mrkdwn",
+          text: cut(`Org \`${safeCode(orgId)}\` is already added as *${esc(existingLabel)}*. Replace its API key?`, MAX_TEXT),
+        },
+      },
+      {
+        type: "input",
+        block_id: ADD_BLOCK_LABEL,
+        label: { type: "plain_text", text: "Account label" },
+        hint: { type: "plain_text", text: "Keep the existing label or edit it to rename." },
+        element: {
+          type: "plain_text_input",
+          action_id: "label",
+          initial_value: cut(nextLabel || existingLabel, MAX_ACCOUNT_LABEL_LEN),
+          max_length: MAX_ACCOUNT_LABEL_LEN,
+        },
+      },
+      {
+        type: "context",
+        elements: [{ type: "mrkdwn", text: whNote }],
+      },
+    ],
+  };
+}
+
+/**
+ * Pure builder for /add immediate "Working..." view returned within 3s.
+ * @param {{ label: string, orgId: string, isRotation: boolean }} opts
+ */
+function buildAddWorkingView({ label, orgId, isRotation }) {
+  return {
+    type: "modal",
+    callback_id: "ib_add_working",
+    title: { type: "plain_text", text: "Add InstaBox account" },
+    close: { type: "plain_text", text: "Close" },
+    blocks: [
+      {
+        type: "section",
+        text: {
+          type: "mrkdwn",
+          text: cut(
+            `Working on *${esc(label)}* (\`${safeCode(orgId)}\`)...\nSaving ${isRotation ? "rotated key" : "account"}, configuring webhook, and syncing machines.\n_Live in this isolate now; all edge isolates within 60s._`,
+            MAX_TEXT
+          ),
+        },
+      },
+    ],
+  };
+}
+
+/**
+ * Pure builder for /add final result view posted via views.update.
+ * @param {{ label: string, orgId: string, isRotation: boolean, usageSummary: string, webhookStatus: string, testResult: string, liveMachines: number, manualSteps?: string }} opts
+ */
+function buildAddResultView({ label, orgId, isRotation, usageSummary, webhookStatus, testResult, liveMachines, manualSteps = "" }) {
+  const lines = [
+    `*Account:* ${esc(label)} (\`${safeCode(orgId)}\`)`,
+    `*Plan usage:* ${esc(usageSummary)}`,
+    `*Webhook:* ${esc(webhookStatus)}`,
+    `*Webhook test:* ${esc(testResult)}`,
+    `*Machines:* ${liveMachines} live`,
+    "*Status:* Live in this isolate now; live in under a minute across all edge isolates (60s cache).",
+  ];
+  if (manualSteps) lines.push(`*Manual setup:* ${esc(manualSteps)}`);
+  return {
+    type: "modal",
+    callback_id: "ib_add_done",
+    title: { type: "plain_text", text: isRotation ? "Account key rotated" : "Account added" },
+    close: { type: "plain_text", text: "Close" },
+    blocks: [
+      {
+        type: "section",
+        text: {
+          type: "mrkdwn",
+          text: cut(lines.join("\n"), MAX_TEXT),
+        },
+      },
+    ],
+  };
+}
+
+/**
+ * Loads existing org_id -> label and lower(label) -> org_id across merged env + D1 accounts.
+ * @param {Env} env
+ * @returns {Promise<{ orgLabels: Record<string, string>, labelToOrg: Record<string, string> }>}
+ */
+async function loadAccountRegistry(env) {
+  const accountsData = await loadAccounts(env);
+  /** @type {Record<string, string>} */
+  const orgLabels = { ...accountsData.orgNames };
+  if (env.DB) {
+    try {
+      const { results } = await env.DB.prepare("SELECT org_id, label, enabled FROM accounts").all();
+      for (const row of results ?? []) {
+        const orgId = String(row?.org_id ?? "").trim();
+        const label = String(row?.label ?? "").trim();
+        if (orgId && label && Number(row?.enabled ?? 1) !== 0) {
+          orgLabels[orgId] = label;
+        }
+      }
+    } catch (err) {
+      safeError("loadAccountRegistry failed:", String(err));
+    }
+  }
+  /** @type {Record<string, string>} */
+  const labelToOrg = {};
+  for (const [orgId, label] of Object.entries(orgLabels)) {
+    const lower = String(label ?? "").trim().toLowerCase();
+    if (lower) labelToOrg[lower] = orgId;
+  }
+  return { orgLabels, labelToOrg };
+}
+
+/**
+ * Encrypts and upserts an account row into D1 (sort_order = max + 10, COALESCE whsec_enc),
+ * and invalidates accountsCache immediately.
+ * @param {Env} env
+ * @param {{ orgId: string, label: string, apiKeyEnc: string, whsecEnc: string | null }} info
+ */
+async function upsertAccount(env, { orgId, label, apiKeyEnc, whsecEnc }) {
+  const now = new Date().toISOString();
+  let nextSortOrder = 10;
+  try {
+    const { results } = await env.DB.prepare("SELECT COALESCE(MAX(sort_order), 0) AS max_order FROM accounts").all();
+    nextSortOrder = Number(results?.[0]?.max_order ?? 0) + 10;
+  } catch (err) {
+    safeError("max sort_order query failed:", String(err));
+  }
+  await env.DB.prepare(
+    `INSERT INTO accounts (org_id, label, sort_order, enabled, api_key_enc, whsec_enc, created_at, updated_at)
+     VALUES (?, ?, ?, 1, ?, ?, ?, ?)
+     ON CONFLICT(org_id) DO UPDATE SET
+       label = excluded.label,
+       enabled = 1,
+       api_key_enc = excluded.api_key_enc,
+       whsec_enc = COALESCE(excluded.whsec_enc, accounts.whsec_enc),
+       updated_at = excluded.updated_at`
+  ).bind(orgId, label, nextSortOrder, apiKeyEnc, whsecEnc, now, now).run();
+  accountsCache = null;
+}
+
+/**
+ * Background /add setup: creates & tests webhook if requested, reconciles machines,
+ * logs to actions_log (no secrets), and updates the Slack modal by view_id.
+ * @param {Env} env
+ * @param {{ userId: string, viewId: string, orgId: string, label: string, apiKey: string, hasManualWhsec: boolean, createWebhook: boolean, webhooksEnabled: boolean, isRotation: boolean, initialUsageSummary: string, webhookBase: string }} opts
+ */
+async function completeAddAccountBackground(env, {
+  userId,
+  viewId,
+  orgId,
+  label,
+  apiKey,
+  hasManualWhsec,
+  createWebhook,
+  webhooksEnabled,
+  isRotation,
+  initialUsageSummary,
+  webhookBase,
+}) {
+  let webhookStatus = hasManualWhsec
+    ? "pasted"
+    : (isRotation ? "kept existing secret" : "manual needed");
+  let testResult = "skipped";
+  let manualSteps = "";
+  let webhookShort = hasManualWhsec ? "pasted" : (isRotation ? "kept" : "skipped");
+  let usageSummary = initialUsageSummary;
+
+  try {
+    if (!hasManualWhsec && createWebhook) {
+      if (webhooksEnabled === false) {
+        webhookStatus = "manual needed (webhooks disabled on server)";
+        webhookShort = "disabled";
+        manualSteps = `Enable webhooks on the server or register ${webhookBase}/ manually and update with /add.`;
+      } else {
+        let webhookId = "";
+        try {
+          const whRes = await instabox(env, apiKey, "POST", `/v1/orgs/${encodeURIComponent(orgId)}/webhooks`, {
+            body: {
+              url: `${webhookBase}/`,
+              description: `InstaBox Slack Relay (${label})`.slice(0, 200),
+              events: WEBHOOK_EVENTS,
+            },
+          });
+          if (whRes.ok && whRes.data?.secret && String(whRes.data.secret).startsWith("whsec_")) {
+            const newWhsecEnc = await encryptSecret(String(whRes.data.secret), String(env.ENCRYPTION_KEY));
+            const now = new Date().toISOString();
+            await env.DB.prepare(
+              "UPDATE accounts SET whsec_enc = ?, updated_at = ? WHERE org_id = ?"
+            ).bind(newWhsecEnc, now, orgId).run();
+            accountsCache = null;
+            webhookId = String(whRes.data?.id ?? "");
+            webhookStatus = "created";
+            webhookShort = "created";
+          } else if (whRes.ok) {
+            webhookStatus = "created (no secret returned; manual needed)";
+            webhookShort = "no_secret";
+            manualSteps = `Paste the whsec_ secret via /add (replace key) or scripts/add-account.mjs.`;
+          } else {
+            const code = String(whRes.data?.code ?? whRes.data?.error?.code ?? "");
+            const scopeNote = whRes.status === 403 ? " (key needs machines:write and org owner/admin role)" : "";
+            webhookStatus = `manual needed (HTTP ${whRes.status || "err"}${code ? ` ${code}` : ""})${scopeNote}`;
+            webhookShort = `err_${whRes.status || 0}`;
+            manualSteps = `Run \`instabox webhooks create ${webhookBase}/\` (or create in dashboard), then run /add again and paste the whsec_ secret.`;
+          }
+        } catch (err) {
+          safeError("webhook create failed:", String(err));
+          webhookStatus = "manual needed (network error)";
+          webhookShort = "net_err";
+          manualSteps = `Create a webhook pointing to ${webhookBase}/ in InstaBox, then run /add again and paste the whsec_ secret.`;
+        }
+
+        if (webhookId) {
+          try {
+            const testRes = await instabox(
+              env,
+              apiKey,
+              "POST",
+              `/v1/orgs/${encodeURIComponent(orgId)}/webhooks/${encodeURIComponent(webhookId)}/test`,
+              { body: {} }
+            );
+            testResult = testRes.ok ? "queued (202)" : `failed (HTTP ${testRes.status || "err"})`;
+          } catch {
+            testResult = "failed (network error)";
+          }
+        }
+      }
+    }
+
+    const [rec, usageRes] = await Promise.all([
+      reconcileOrg(env, orgId),
+      instabox(env, apiKey, "GET", `/v1/usage?org=${encodeURIComponent(orgId)}`).catch(() => ({ ok: false, data: null })),
+    ]);
+    if (usageRes?.ok && usageRes.data) {
+      usageSummary = formatAddUsageSummary(usageRes.data);
+    }
+
+    await logAction(env, {
+      userId,
+      action: isRotation ? "account.rotate" : "account.add",
+      orgId,
+      target: label,
+      ok: true,
+      detail: `webhook=${webhookShort} test=${testResult} live=${rec.live}`,
+    });
+
+    const finalView = buildAddResultView({
+      label,
+      orgId,
+      isRotation,
+      usageSummary,
+      webhookStatus,
+      testResult,
+      liveMachines: rec.live,
+      manualSteps,
+    });
+    if (viewId) {
+      await updateSlackModal(env, viewId, finalView).catch(() => {});
+    }
+  } catch (err) {
+    safeError("completeAddAccountBackground failed:", String(err));
+  }
+}
+
+/**
+ * Persists the account immediately, clears cache, returns Working view, and schedules background setup.
+ * @param {Env} env
+ * @param {{ userId: string, viewId: string, orgId: string, label: string, apiKey: string, apiKeyEnc: string, whsec: string, whsecEnc: string | null, createWebhook: boolean, webhooksEnabled: boolean, isRotation: boolean, usageSummary: string, webhookBase: string, ctx?: Ctx }} opts
+ * @returns {Promise<Response>}
+ */
+async function saveAddAccountAndStartBg(env, {
+  userId,
+  viewId,
+  orgId,
+  label,
+  apiKey,
+  apiKeyEnc,
+  whsec,
+  whsecEnc,
+  createWebhook,
+  webhooksEnabled,
+  isRotation,
+  usageSummary,
+  webhookBase,
+  ctx,
+}) {
+  /** @param {any} body */
+  const json = (body) => new Response(JSON.stringify(body), { headers: { "content-type": "application/json" } });
+  await upsertAccount(env, { orgId, label, apiKeyEnc, whsecEnc });
+  const bg = completeAddAccountBackground(env, {
+    userId,
+    viewId,
+    orgId,
+    label,
+    apiKey,
+    hasManualWhsec: Boolean(whsec),
+    createWebhook,
+    webhooksEnabled,
+    isRotation,
+    initialUsageSummary: usageSummary,
+    webhookBase,
+  });
+  if (ctx?.waitUntil) ctx.waitUntil(bg);
+  else await bg;
+
+  return json({
+    response_action: "update",
+    view: buildAddWorkingView({ label, orgId, isRotation }),
+  });
+}
+
+/**
+ * Handles /add Modal 1 submission (ib_add_modal).
+ * @param {Env} env @param {any} payload @param {string} webhookBase @param {Ctx} [ctx]
+ * @returns {Promise<Response>}
+ */
+async function handleAddModalSubmission(env, payload, webhookBase = "https://worker.example", ctx) {
+  /** @param {any} body */
+  const json = (body) => new Response(JSON.stringify(body), { headers: { "content-type": "application/json" } });
+  const meta = parseViewMeta(payload);
+  const userId = String(payload?.user?.id ?? "");
+  const channelId = String(meta?.channel_id ?? "");
+  const denied = authorize(env, userId, channelId);
+  if (denied) return json({ response_action: "errors", errors: { [ADD_BLOCK_LABEL]: denied } });
+
+  if (!String(env.ENCRYPTION_KEY ?? "").trim()) {
+    return json({ response_action: "errors", errors: { [ADD_BLOCK_KEY]: "ENCRYPTION_KEY is not configured." } });
+  }
+  if (!env.DB) {
+    return json({ response_action: "errors", errors: { [ADD_BLOCK_LABEL]: "Database (DB) is not configured." } });
+  }
+
+  const values = payload?.view?.state?.values ?? {};
+  const label = stripControlSingle(values?.[ADD_BLOCK_LABEL]?.label?.value ?? "");
+  const apiKey = stripControlSingle(values?.[ADD_BLOCK_KEY]?.api_key?.value ?? "");
+  const whsec = stripControlSingle(values?.[ADD_BLOCK_WHSEC]?.whsec?.value ?? "");
+  const selectedCreate = Array.isArray(values?.[ADD_BLOCK_CREATE_WH]?.create_webhook?.selected_options)
+    && values[ADD_BLOCK_CREATE_WH].create_webhook.selected_options.some((o) => o?.value === "create");
+  const createWebhook = whsec ? false : selectedCreate;
+
+  /** @type {Record<string, string>} */
+  const errors = {};
+  const labelErr = validateAccountLabelSyntax(label);
+  if (labelErr) errors[ADD_BLOCK_LABEL] = labelErr;
+  const keyErr = validateApiKeyInput(apiKey);
+  if (keyErr) errors[ADD_BLOCK_KEY] = keyErr;
+  const whsecErr = validateWhsecInput(whsec);
+  if (whsecErr) errors[ADD_BLOCK_WHSEC] = whsecErr;
+  if (Object.keys(errors).length > 0) return json({ response_action: "errors", errors });
+
+  try {
+    const [meRes, orgsRes, usageRes] = await Promise.all([
+      instabox(env, apiKey, "GET", "/v1/me", { timeoutMs: API_MODAL_TIMEOUT_MS }),
+      instabox(env, apiKey, "GET", "/v1/orgs", { timeoutMs: API_MODAL_TIMEOUT_MS }),
+      instabox(env, apiKey, "GET", "/v1/usage", { timeoutMs: API_MODAL_TIMEOUT_MS }),
+    ]);
+
+    if (meRes.timedOut || orgsRes.timedOut || usageRes.timedOut) {
+      return json({ response_action: "errors", errors: { [ADD_BLOCK_KEY]: "InstaBox timed out verifying this API key. Try again." } });
+    }
+    if (!meRes.ok) {
+      return json({
+        response_action: "errors",
+        errors: { [ADD_BLOCK_KEY]: explainFailure("Verify key (/v1/me)", label, meRes.status, meRes.data, meRes.retryAfter) },
+      });
+    }
+    if (!orgsRes.ok) {
+      return json({
+        response_action: "errors",
+        errors: { [ADD_BLOCK_KEY]: explainFailure("List orgs (/v1/orgs)", label, orgsRes.status, orgsRes.data, orgsRes.retryAfter) },
+      });
+    }
+    if (!usageRes.ok) {
+      const scope = usageRes.status === 403 ? "machines:read or images:read" : null;
+      return json({
+        response_action: "errors",
+        errors: { [ADD_BLOCK_KEY]: explainFailure("Read usage (/v1/usage)", label, usageRes.status, usageRes.data, usageRes.retryAfter, scope) },
+      });
+    }
+
+    const candidates = resolveOrgCandidates(meRes.data, orgsRes.data, usageRes.data);
+    if (candidates.length === 0) {
+      return json({ response_action: "errors", errors: { [ADD_BLOCK_KEY]: "Could not determine an organization ID for this API key." } });
+    }
+
+    const usageSummary = formatAddUsageSummary(usageRes.data);
+    const webhooksEnabled = meRes.data?.webhooksEnabled !== false;
+    const keyEnc = await encryptSecret(apiKey, String(env.ENCRYPTION_KEY));
+    const whsecEnc = whsec ? await encryptSecret(whsec, String(env.ENCRYPTION_KEY)) : null;
+
+    if (candidates.length > 1) {
+      return json({
+        response_action: "update",
+        view: buildAddPickOrgModal({
+          channelId,
+          label,
+          candidates,
+          keyEnc,
+          whsecEnc,
+          createWebhook,
+          usageSummary,
+          webhooksEnabled,
+        }),
+      });
+    }
+
+    const orgId = candidates[0].id;
+    const registry = await loadAccountRegistry(env);
+    const clashOrg = registry.labelToOrg[label.toLowerCase()];
+    if (clashOrg && clashOrg !== orgId) {
+      return json({
+        response_action: "errors",
+        errors: { [ADD_BLOCK_LABEL]: `Label "${label}" is already used by ${clashOrg}. Choose a unique label.` },
+      });
+    }
+
+    const existingLabel = registry.orgLabels[orgId];
+    if (existingLabel) {
+      const nextLabel = label.toLowerCase() === existingLabel.toLowerCase() ? existingLabel : label;
+      return json({
+        response_action: "update",
+        view: buildAddConfirmReplaceModal({
+          channelId,
+          orgId,
+          existingLabel,
+          nextLabel,
+          keyEnc,
+          whsecEnc,
+          createWebhook,
+          usageSummary,
+          webhooksEnabled,
+        }),
+      });
+    }
+
+    const viewId = String(payload?.view?.id ?? "");
+    return saveAddAccountAndStartBg(env, {
+      userId,
+      viewId,
+      orgId,
+      label,
+      apiKey,
+      apiKeyEnc: keyEnc,
+      whsec,
+      whsecEnc,
+      createWebhook,
+      webhooksEnabled,
+      isRotation: false,
+      usageSummary,
+      webhookBase,
+      ctx,
+    });
+  } catch (err) {
+    safeError("add modal verify error:", String(err));
+    return json({ response_action: "errors", errors: { [ADD_BLOCK_KEY]: "Could not verify API key with InstaBox." } });
+  }
+}
+
+/**
+ * Handles /add ambiguous-org picker submission (ib_add_pick_org).
+ * @param {Env} env @param {any} payload @param {string} webhookBase @param {Ctx} [ctx]
+ * @returns {Promise<Response>}
+ */
+async function handleAddPickOrgSubmission(env, payload, webhookBase = "https://worker.example", ctx) {
+  /** @param {any} body */
+  const json = (body) => new Response(JSON.stringify(body), { headers: { "content-type": "application/json" } });
+  const meta = parseViewMeta(payload);
+  const userId = String(payload?.user?.id ?? "");
+  const channelId = String(meta?.channel_id ?? "");
+  const denied = authorize(env, userId, channelId);
+  if (denied) return json({ response_action: "errors", errors: { [ADD_BLOCK_ORG]: denied } });
+
+  if (!String(env.ENCRYPTION_KEY ?? "").trim() || !env.DB) {
+    return json({ response_action: "errors", errors: { [ADD_BLOCK_ORG]: "ENCRYPTION_KEY or DB is not configured." } });
+  }
+
+  const values = payload?.view?.state?.values ?? {};
+  const orgId = String(values?.[ADD_BLOCK_ORG]?.org_id?.selected_option?.value ?? "").trim();
+  if (!ORG_ID.test(orgId)) {
+    return json({ response_action: "errors", errors: { [ADD_BLOCK_ORG]: "Select an organization." } });
+  }
+
+  const label = String(meta?.label ?? "");
+  const keyEnc = String(meta?.key_enc ?? "");
+  const whsecEnc = meta?.whsec_enc ? String(meta.whsec_enc) : null;
+  const createWebhook = Boolean(meta?.create_webhook);
+  const webhooksEnabled = meta?.webhooks_enabled !== false;
+  const usageSummary = String(meta?.usage_summary ?? "machines ?/1, snapshots ?/5");
+
+  const registry = await loadAccountRegistry(env);
+  const clashOrg = registry.labelToOrg[label.toLowerCase()];
+  if (clashOrg && clashOrg !== orgId) {
+    return json({
+      response_action: "errors",
+      errors: { [ADD_BLOCK_ORG]: `Label "${label}" is already used by ${clashOrg}. Re-run /add with a unique label.` },
+    });
+  }
+
+  const existingLabel = registry.orgLabels[orgId];
+  if (existingLabel) {
+    const nextLabel = label.toLowerCase() === existingLabel.toLowerCase() ? existingLabel : label;
+    return json({
+      response_action: "update",
+      view: buildAddConfirmReplaceModal({
+        channelId,
+        orgId,
+        existingLabel,
+        nextLabel,
+        keyEnc,
+        whsecEnc,
+        createWebhook,
+        usageSummary,
+        webhooksEnabled,
+      }),
+    });
+  }
+
+  let apiKey = "";
+  let whsec = "";
+  try {
+    apiKey = await decryptSecret(keyEnc, String(env.ENCRYPTION_KEY));
+    if (whsecEnc) whsec = await decryptSecret(whsecEnc, String(env.ENCRYPTION_KEY));
+  } catch {
+    return json({ response_action: "errors", errors: { [ADD_BLOCK_ORG]: "Could not decrypt submitted credentials; re-run /add." } });
+  }
+
+  const viewId = String(payload?.view?.id ?? "");
+  return saveAddAccountAndStartBg(env, {
+    userId,
+    viewId,
+    orgId,
+    label,
+    apiKey,
+    apiKeyEnc: keyEnc,
+    whsec,
+    whsecEnc,
+    createWebhook,
+    webhooksEnabled,
+    isRotation: false,
+    usageSummary,
+    webhookBase,
+    ctx,
+  });
+}
+
+/**
+ * Handles /add key-rotation confirmation submission (ib_add_confirm).
+ * @param {Env} env @param {any} payload @param {string} webhookBase @param {Ctx} [ctx]
+ * @returns {Promise<Response>}
+ */
+async function handleAddConfirmReplaceSubmission(env, payload, webhookBase = "https://worker.example", ctx) {
+  /** @param {any} body */
+  const json = (body) => new Response(JSON.stringify(body), { headers: { "content-type": "application/json" } });
+  const meta = parseViewMeta(payload);
+  const userId = String(payload?.user?.id ?? "");
+  const channelId = String(meta?.channel_id ?? "");
+  const denied = authorize(env, userId, channelId);
+  if (denied) return json({ response_action: "errors", errors: { [ADD_BLOCK_LABEL]: denied } });
+
+  if (!String(env.ENCRYPTION_KEY ?? "").trim() || !env.DB) {
+    return json({ response_action: "errors", errors: { [ADD_BLOCK_LABEL]: "ENCRYPTION_KEY or DB is not configured." } });
+  }
+
+  const orgId = String(meta?.org_id ?? "");
+  const existingLabel = String(meta?.existing_label ?? "");
+  const values = payload?.view?.state?.values ?? {};
+  const rawLabel = stripControlSingle(values?.[ADD_BLOCK_LABEL]?.label?.value ?? "");
+  const label = rawLabel || existingLabel;
+  const labelErr = validateAccountLabelSyntax(label);
+  if (labelErr) return json({ response_action: "errors", errors: { [ADD_BLOCK_LABEL]: labelErr } });
+  if (!ORG_ID.test(orgId)) return json({ response_action: "errors", errors: { [ADD_BLOCK_LABEL]: "Invalid organization context." } });
+
+  const registry = await loadAccountRegistry(env);
+  const clashOrg = registry.labelToOrg[label.toLowerCase()];
+  if (clashOrg && clashOrg !== orgId) {
+    return json({
+      response_action: "errors",
+      errors: { [ADD_BLOCK_LABEL]: `Label "${label}" is already used by ${clashOrg}. Choose a unique label.` },
+    });
+  }
+
+  const keyEnc = String(meta?.key_enc ?? "");
+  const whsecEnc = meta?.whsec_enc ? String(meta.whsec_enc) : null;
+  const createWebhook = Boolean(meta?.create_webhook);
+  const webhooksEnabled = meta?.webhooks_enabled !== false;
+  const usageSummary = String(meta?.usage_summary ?? "machines ?/1, snapshots ?/5");
+
+  let apiKey = "";
+  let whsec = "";
+  try {
+    apiKey = await decryptSecret(keyEnc, String(env.ENCRYPTION_KEY));
+    if (whsecEnc) whsec = await decryptSecret(whsecEnc, String(env.ENCRYPTION_KEY));
+  } catch {
+    return json({ response_action: "errors", errors: { [ADD_BLOCK_LABEL]: "Could not decrypt submitted credentials; re-run /add." } });
+  }
+
+  const viewId = String(payload?.view?.id ?? "");
+  return saveAddAccountAndStartBg(env, {
+    userId,
+    viewId,
+    orgId,
+    label,
+    apiKey,
+    apiKeyEnc: keyEnc,
+    whsec,
+    whsecEnc,
+    createWebhook,
+    webhooksEnabled,
+    isRotation: true,
+    usageSummary,
+    webhookBase,
+    ctx,
   });
 }
 
@@ -3205,7 +4133,7 @@ async function handleNoteCommand(form, env, accountsData) {
       machineName = String(results[0].name ?? machineId);
     }
   } catch (err) {
-    console.error("machine lookup failed:", String(err));
+    safeError("machine lookup failed:", String(err));
   }
 
   if (!machineId && accountsData.keys[resolved.orgId]) {
@@ -3225,7 +4153,7 @@ async function handleNoteCommand(form, env, accountsData) {
         machineState = typeof first.state === "string" && first.state.trim() ? first.state.trim() : null;
       }
     } catch (err) {
-      console.error("InstaBox API machine lookup failed:", String(err));
+      safeError("InstaBox API machine lookup failed:", String(err));
     }
   }
 
@@ -3265,7 +4193,7 @@ async function handleNoteCommand(form, env, accountsData) {
       machineState
     ).run();
   } catch (err) {
-    console.error("save note failed:", String(err));
+    safeError("save note failed:", String(err));
     return {
       response_type: "ephemeral",
       text: "Failed to save note to D1.",
@@ -3324,7 +4252,7 @@ async function handleMachinesCommand(env, accountsData) {
 
     rows = Array.isArray(results) ? results : [];
   } catch (err) {
-    console.error("machines list failed:", String(err));
+    safeError("machines list failed:", String(err));
     return { response_type: "ephemeral", text: "Failed to read machines from D1." };
   }
 
@@ -3440,6 +4368,23 @@ async function handleSlashCommand(form, env, ctx) {
     }
     return json(await handleNoteCommand(form, env, accountsData));
   }
+  if (command === "/add") {
+    if (!String(env.ENCRYPTION_KEY ?? "").trim()) {
+      return json({ response_type: "ephemeral", text: "Cannot add accounts: ENCRYPTION_KEY is not configured." });
+    }
+    if (!env.DB) {
+      return json({ response_type: "ephemeral", text: "Cannot add accounts: database (DB) is not configured." });
+    }
+    if (!String(env.SLACK_BOT_TOKEN ?? "").trim()) {
+      return json({ response_type: "ephemeral", text: "Cannot open /add modal: SLACK_BOT_TOKEN is not configured." });
+    }
+    const view = buildAddModal({ channelId });
+    const opened = await openSlackModal(env, form.get("trigger_id"), view);
+    if (!opened.ok) {
+      return json({ response_type: "ephemeral", text: `Could not open add account modal (${opened.error}).` });
+    }
+    return new Response("");
+  }
   if (command === "/create") {
     const accounts = menuAccounts(accountsData);
     if (accounts.length === 0) {
@@ -3505,6 +4450,7 @@ async function handleSlackInteraction(req, env, ctx) {
     return new Response("bad payload", { status: 400 });
   }
 
+  const base = (env.PUBLIC_URL ?? new URL(req.url).origin).replace(/\/$/, "");
   if (payload?.type === "view_submission") {
     const cb = String(payload?.view?.callback_id ?? "");
     if (cb === NOTE_MODAL_CALLBACK_ID) return await handleNoteModalSubmission(env, payload);
@@ -3513,9 +4459,11 @@ async function handleSlackInteraction(req, env, ctx) {
     if (cb === SNAP_DELETE_CALLBACK_ID) return await handleSnapDeleteSubmission(env, payload);
     if (cb === CREATE_STEP1_CALLBACK_ID) return await handleCreateStep1Submission(env, payload);
     if (cb === CREATE_SNAP_CALLBACK_ID) return await handleCreateSnapSubmission(env, payload);
+    if (cb === ADD_MODAL_CALLBACK_ID) return await handleAddModalSubmission(env, payload, base, ctx);
+    if (cb === ADD_PICK_ORG_CALLBACK_ID) return await handleAddPickOrgSubmission(env, payload, base, ctx);
+    if (cb === ADD_CONFIRM_CALLBACK_ID) return await handleAddConfirmReplaceSubmission(env, payload, base, ctx);
   }
 
-  const base = (env.PUBLIC_URL ?? new URL(req.url).origin).replace(/\/$/, "");
   const actionId = String(payload?.actions?.[0]?.action_id ?? "");
   if (payload?.type === "block_actions") {
     if (payload?.view?.callback_id === NOTE_MODAL_CALLBACK_ID && actionId === "machine_id") {
@@ -3592,7 +4540,7 @@ async function handleInstaboxWebhook(req, env, url, ctx) {
         await reconcileOrg(env, orgId, accounts);
       }
     })().catch((err) => {
-      console.error("webhook background sync failed:", String(err));
+      safeError("webhook background sync failed:", String(err));
     });
     ctx.waitUntil(bgSync);
     const notesMap = await getNotes(env, [sandboxId]);
@@ -3606,12 +4554,12 @@ async function handleInstaboxWebhook(req, env, url, ctx) {
   // incoming webhook: container card first, classic blocks if Slack refuses it
   let result = await postToSlack(env.SLACK_URL, renderContainer(view, `${iconBase}/icon/${view.icon}.png`));
   if (!result.ok && result.status === 400) {
-    console.log("slack rejected container block, using classic layout:", result.text);
+    safeLog("slack rejected container block, using classic layout:", result.text);
     result = await postToSlack(env.SLACK_URL, renderClassic(view));
   }
 
   if (!result.ok) {
-    console.log("slack error:", result.status, result.text);
+    safeLog("slack error:", result.status, result.text);
     return new Response("slack error", { status: 502 }); // InstaBox will retry
   }
   return new Response("ok");
@@ -3714,6 +4662,25 @@ export const __test = {
   buildCreateResultView,
   handleCreateStep1Submission,
   handleCreateSnapSubmission,
+  redactSecrets,
+  safeLog,
+  safeError,
+  accountPicker,
+  pickedOrgs,
+  buildCommandPanel,
+  buildMenuBlocks,
+  validateAccountLabelSyntax,
+  validateApiKeyInput,
+  validateWhsecInput,
+  resolveOrgCandidates,
+  buildAddModal,
+  buildAddPickOrgModal,
+  buildAddConfirmReplaceModal,
+  buildAddWorkingView,
+  buildAddResultView,
+  handleAddModalSubmission,
+  handleAddPickOrgSubmission,
+  handleAddConfirmReplaceSubmission,
 };
 
 

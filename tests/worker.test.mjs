@@ -60,6 +60,23 @@ const {
   buildCreateResultView,
   handleCreateStep1Submission,
   handleCreateSnapSubmission,
+  redactSecrets,
+  safeLog,
+  safeError,
+  accountPicker,
+  pickedOrgs,
+  validateAccountLabelSyntax,
+  validateApiKeyInput,
+  validateWhsecInput,
+  resolveOrgCandidates,
+  buildAddModal,
+  buildAddPickOrgModal,
+  buildAddConfirmReplaceModal,
+  buildAddWorkingView,
+  buildAddResultView,
+  handleAddModalSubmission,
+  handleAddPickOrgSubmission,
+  handleAddConfirmReplaceSubmission,
 } = __test;
 
 /** Generates a random 32-byte base64 key for tests. */
@@ -1901,5 +1918,492 @@ test("Phase 3: /create account filtering, 1-per-account API guard, POST without 
     assert.match(err403.errors.ib_create_account, /machines:write/);
   } finally {
     globalThis.fetch = origFetch;
+  }
+});
+
+test("Phase 5: validation, org resolution, redaction, 25-account multi_static_select picker, and modal limits", () => {
+  // Label / API key / whsec validation
+  assert.equal(validateAccountLabelSyntax("E27"), null);
+  assert.equal(validateAccountLabelSyntax("Team Box_1-a"), null);
+  assert.ok(validateAccountLabelSyntax(""));
+  assert.ok(validateAccountLabelSyntax("bad!label"));
+  assert.ok(validateAccountLabelSyntax("a".repeat(31)));
+
+  assert.equal(validateApiKeyInput("ibk_abcDEF_123-xyz"), null);
+  assert.ok(validateApiKeyInput(""));
+  assert.ok(validateApiKeyInput("not_ibk_123"));
+  assert.ok(validateApiKeyInput("ibk_has space"));
+  assert.ok(validateApiKeyInput("ibk_" + "a".repeat(197)));
+
+  assert.equal(validateWhsecInput(""), null);
+  assert.equal(validateWhsecInput("whsec_abc123+/="), null);
+  assert.ok(validateWhsecInput("bad_secret"));
+  assert.ok(validateWhsecInput("whsec_has space"));
+
+  // Org resolution: pinned orgId vs multiple orgs
+  assert.deepEqual(
+    resolveOrgCandidates({ orgId: "org_ws1", org: { id: "org_ws1", name: "WS", tier: "pro", kind: "workspace" } }, { orgs: [{ id: "org_p1" }, { id: "org_ws1", name: "WS" }] }, {}),
+    [{ id: "org_ws1", name: "WS", tier: "pro", kind: "workspace" }]
+  );
+  assert.equal(
+    resolveOrgCandidates({}, { orgs: [{ id: "org_p1", name: "Personal" }, { id: "org_w1", name: "Work" }] }, {}).length,
+    2
+  );
+
+  // Redaction helper + safeLog / safeError
+  assert.equal(
+    redactSecrets("failed with ibk_secret_XYZ-123 and whsec_abc+/=123"),
+    "failed with ibk_[REDACTED] and whsec_[REDACTED]"
+  );
+  const origLog = console.log;
+  const origErr = console.error;
+  /** @type {string[]} */
+  const logged = [];
+  console.log = (...args) => logged.push(args.join(" "));
+  console.error = (...args) => logged.push(args.join(" "));
+  try {
+    safeLog("key ibk_my_real_token_99");
+    safeError("sec whsec_my_real_whsec_99==");
+  } finally {
+    console.log = origLog;
+    console.error = origErr;
+  }
+  assert.ok(logged.every((line) => !line.includes("ibk_my_real_token_99") && !line.includes("whsec_my_real_whsec_99")));
+
+  // 25-account picker (multi_static_select, sorted by sort_order, max 100)
+  /** @type {Record<string, string>} */
+  const keys25 = {};
+  /** @type {Record<string, string>} */
+  const names25 = {};
+  /** @type {Record<string, number>} */
+  const orders25 = {};
+  for (let i = 0; i < 25; i++) {
+    const orgId = `org_a${i}`;
+    keys25[orgId] = `ibk_fake_${i}`;
+    names25[orgId] = `ACCT_${String(25 - i).padStart(2, "0")}`;
+    orders25[orgId] = (25 - i) * 10;
+  }
+  const picker25 = accountPicker({ keys: keys25, orgNames: names25, whsecs: [], whsecByOrg: {}, sortOrders: orders25 });
+  assert.equal(picker25.block_id, "ib_menu");
+  assert.equal(picker25.elements[0].action_id, "ib_pick");
+  assert.equal(picker25.elements[0].type, "multi_static_select");
+  assert.equal(picker25.elements[0].options.length, 25);
+  assert.equal(picker25.elements[0].options[0].text.text, "ACCT_01"); // lowest sort_order (10) first
+  assert.equal(picker25.elements[0].options[24].text.text, "ACCT_25");
+  assert.deepEqual(
+    pickedOrgs({ state: { values: { ib_menu: { ib_pick: { selected_options: [{ value: "org_a0" }, { value: "org_a24" }] } } } } }),
+    ["org_a0", "org_a24"]
+  );
+
+  // 120-account picker caps at 100
+  /** @type {Record<string, string>} */
+  const keys120 = {};
+  /** @type {Record<string, string>} */
+  const names120 = {};
+  for (let i = 0; i < 120; i++) {
+    keys120[`org_m${i}`] = `ibk_fake_${i}`;
+    names120[`org_m${i}`] = `M${i}`;
+  }
+  const picker120 = accountPicker({ keys: keys120, orgNames: names120, whsecs: [], whsecByOrg: {} });
+  assert.equal(picker120.elements[0].options.length, 100);
+
+  // Modal JSON limits for all /add views
+  const addM = buildAddModal({ channelId: "C1" });
+  assert.deepEqual(JSON.parse(addM.private_metadata), { channel_id: "C1" });
+  assert.equal(addM.blocks[0].type, "context");
+  assert.match(addM.blocks[0].elements[0].text, /The key is sent through Slack\. Use a scoped key\. It is not posted in the channel\./);
+  assert.equal(addM.blocks[4].element.initial_options[0].value, "create");
+
+  const manyOrgs = Array.from({ length: 120 }, (_, i) => ({ id: `org_${i}`, name: `Org ${i}`, tier: "free", kind: "personal" }));
+  const pickM = buildAddPickOrgModal({
+    channelId: "C1",
+    label: "WORK",
+    candidates: manyOrgs,
+    keyEnc: "iv:ct",
+    whsecEnc: null,
+    createWebhook: true,
+    usageSummary: "machines 0/1, snapshots 0/5",
+  });
+  assert.equal(pickM.blocks[1].element.options.length, 100);
+  const confM = buildAddConfirmReplaceModal({
+    channelId: "C1",
+    orgId: "org_1",
+    existingLabel: "E27",
+    nextLabel: "E27",
+    keyEnc: "iv:ct",
+    whsecEnc: null,
+    createWebhook: false,
+    usageSummary: "machines 0/1, snapshots 0/5",
+  });
+  const workM = buildAddWorkingView({ label: "E27", orgId: "org_1", isRotation: false });
+  const doneM = buildAddResultView({
+    label: "E27",
+    orgId: "org_1",
+    isRotation: false,
+    usageSummary: "machines 0/1, snapshots 0/5",
+    webhookStatus: "created",
+    testResult: "queued (202)",
+    liveMachines: 1,
+  });
+  for (const v of [addM, pickM, confM, workM, doneM]) {
+    assert.ok(v.title.text.length <= 24);
+    if (v.submit) assert.ok(v.submit.text.length <= 24);
+    if (v.close) assert.ok(v.close.text.length <= 24);
+    assert.ok(v.blocks.length <= 100);
+    if (v.private_metadata) assert.ok(v.private_metadata.length <= 3000);
+  }
+});
+
+test("Phase 5: /add end-to-end (missing env, auth, 1 org, webhook create+test+reconcile, multi-org ciphertext, errors, rotation, label clash, redaction)", async () => {
+  const signingSecret = "slack_sec";
+  const encKey = makeTestKey();
+  const existingKeyEnc = await encryptSecret("ibk_old_key_12345", encKey);
+  const existingWhsecEnc = await encryptSecret("whsec_old_secret_12345==", encKey);
+
+  /** @type {Map<string, any>} */
+  const accountRows = new Map([
+    ["org_existing", { org_id: "org_existing", label: "E27", sort_order: 10, enabled: 1, api_key_enc: existingKeyEnc, whsec_enc: existingWhsecEnc }],
+  ]);
+  /** @type {Map<string, any>} */
+  const machineRows = new Map();
+  /** @type {any[]} */
+  const actionLogs = [];
+
+  const db = {
+    prepare(sql) {
+      const exec = (args = []) => ({
+        all: async () => {
+          if (/SELECT COALESCE\(MAX\(sort_order\), 0\)/i.test(sql)) {
+            let maxOrder = 0;
+            for (const r of accountRows.values()) maxOrder = Math.max(maxOrder, Number(r.sort_order ?? 0));
+            return { results: [{ max_order: maxOrder }] };
+          }
+          if (/FROM accounts/i.test(sql)) {
+            return {
+              results: [...accountRows.values()].sort((a, b) => a.sort_order - b.sort_order || a.label.localeCompare(b.label)),
+            };
+          }
+          return { results: [] };
+        },
+        run: async () => {
+          if (/INSERT INTO accounts/i.test(sql)) {
+            const [org_id, label, sort_order, api_key_enc, whsec_enc, created_at, updated_at] = args;
+            const prev = accountRows.get(org_id);
+            accountRows.set(org_id, {
+              org_id,
+              label,
+              sort_order: prev ? prev.sort_order : sort_order,
+              enabled: 1,
+              api_key_enc,
+              whsec_enc: whsec_enc ?? prev?.whsec_enc ?? null,
+              created_at: prev?.created_at ?? created_at,
+              updated_at,
+            });
+          } else if (/UPDATE accounts SET whsec_enc = \?/i.test(sql)) {
+            const [whsec_enc, updated_at, org_id] = args;
+            const prev = accountRows.get(org_id);
+            if (prev) {
+              prev.whsec_enc = whsec_enc;
+              prev.updated_at = updated_at;
+            }
+          } else if (/INSERT INTO actions_log/i.test(sql)) {
+            actionLogs.push(args);
+          } else if (/INSERT INTO machines/i.test(sql)) {
+            const [machine_id, org_id, name, first_seen, last_started, last_seen, updated_at, state, deleted_at] = args;
+            machineRows.set(machine_id, { machine_id, org_id, name, first_seen, last_started, last_seen, updated_at, state, deleted_at });
+          }
+          return { success: true, meta: { changes: 0 } };
+        },
+      });
+      return { all: () => exec([]).all(), bind: (...args) => exec(args) };
+    },
+  };
+
+  const baseEnv = {
+    SLACK_SIGNING_SECRET: signingSecret,
+    SLACK_BOT_TOKEN: "xoxb-test",
+    SLACK_ALLOWED_USERS: "U1",
+    SLACK_ALLOWED_CHANNEL: "C1",
+    ENCRYPTION_KEY: encKey,
+    PUBLIC_URL: "https://relay.example.com",
+    DB: db,
+  };
+
+  const makeSlash = async (params) => {
+    const body = new URLSearchParams(params).toString();
+    return new Request("https://relay.example.com/slack", { method: "POST", headers: await signSlack(body, signingSecret), body });
+  };
+
+  // 1) Missing ENCRYPTION_KEY or SLACK_BOT_TOKEN or unauthorized user
+  resetAccountsCache();
+  const unauthSlash = await (await worker.fetch(await makeSlash({ command: "/add", user_id: "U99", channel_id: "C1" }), baseEnv, { waitUntil() {} })).json();
+  assert.match(unauthSlash.text, /not on the allowed list/i);
+
+  const noEncSlash = await (await worker.fetch(await makeSlash({ command: "/add", user_id: "U1", channel_id: "C1" }), { ...baseEnv, ENCRYPTION_KEY: "" }, { waitUntil() {} })).json();
+  assert.match(noEncSlash.text, /ENCRYPTION_KEY/i);
+
+  const noBotSlash = await (await worker.fetch(await makeSlash({ command: "/add", user_id: "U1", channel_id: "C1" }), { ...baseEnv, SLACK_BOT_TOKEN: "" }, { waitUntil() {} })).json();
+  assert.match(noBotSlash.text, /SLACK_BOT_TOKEN/i);
+
+  const origFetch = globalThis.fetch;
+  const origLog = console.log;
+  const origErr = console.error;
+  /** @type {string[]} */
+  const allConsole = [];
+  console.log = (...args) => allConsole.push(args.join(" "));
+  console.error = (...args) => allConsole.push(args.join(" "));
+
+  const testApiKey = "ibk_new_super_secret_key_777";
+  const createdWhsec = "whsec_generated_secret_999==";
+
+  try {
+    // 2) /add opens ib_add_modal via views.open
+    /** @type {any} */
+    let opened = null;
+    globalThis.fetch = async (url, init) => {
+      if (String(url) === "https://slack.com/api/views.open") {
+        opened = JSON.parse(String(init?.body ?? "{}"));
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      return new Response("not found", { status: 404 });
+    };
+    const openRes = await worker.fetch(await makeSlash({ command: "/add", user_id: "U1", channel_id: "C1", trigger_id: "trig_add" }), baseEnv, { waitUntil() {} });
+    assert.equal(openRes.status, 200);
+    assert.equal(opened?.view?.callback_id, "ib_add_modal");
+
+    // Helper for ib_add_modal submit
+    const makeAddSubmit = ({ userId = "U1", channelId = "C1", label = "FIN", apiKey = testApiKey, whsec = "", create = true, viewId = "V_ADD_1" } = {}) => ({
+      type: "view_submission",
+      user: { id: userId },
+      view: {
+        id: viewId,
+        callback_id: "ib_add_modal",
+        private_metadata: JSON.stringify({ channel_id: channelId }),
+        state: {
+          values: {
+            ib_add_label: { label: { value: label } },
+            ib_add_key: { api_key: { value: apiKey } },
+            ib_add_whsec: { whsec: { value: whsec } },
+            ib_add_create_wh: { create_webhook: { selected_options: create ? [{ value: "create" }] : [] } },
+          },
+        },
+      },
+    });
+
+    // 3) Unauthorized + 401/403/429/timeout error mapping
+    const unauthSub = await (await handleAddModalSubmission(baseEnv, makeAddSubmit({ userId: "U99" }))).json();
+    assert.equal(unauthSub.response_action, "errors");
+
+    globalThis.fetch = async () => new Response(JSON.stringify({ error: { code: "invalid_key" } }), { status: 401 });
+    const err401 = await (await handleAddModalSubmission(baseEnv, makeAddSubmit())).json();
+    assert.equal(err401.response_action, "errors");
+    assert.match(err401.errors.ib_add_key, /rejected/i);
+
+    globalThis.fetch = async (url) => {
+      if (String(url).includes("/v1/usage")) return new Response(JSON.stringify({ error: { code: "missing_scope" } }), { status: 403 });
+      return new Response(JSON.stringify({ orgId: "org_new1", orgs: [{ id: "org_new1" }] }), { status: 200 });
+    };
+    const err403 = await (await handleAddModalSubmission(baseEnv, makeAddSubmit())).json();
+    assert.equal(err403.response_action, "errors");
+    assert.match(err403.errors.ib_add_key, /machines:read or images:read/);
+
+    globalThis.fetch = async () => new Response(JSON.stringify({ error: { code: "rate_limited" } }), { status: 429, headers: { "retry-after": "15" } });
+    const err429 = await (await handleAddModalSubmission(baseEnv, makeAddSubmit())).json();
+    assert.equal(err429.response_action, "errors");
+    assert.match(err429.errors.ib_add_key, /rate-limited/i);
+
+    globalThis.fetch = async () => { const e = new Error("aborted"); e.name = "AbortError"; throw e; };
+    const errTo = await (await handleAddModalSubmission(baseEnv, makeAddSubmit())).json();
+    assert.equal(errTo.response_action, "errors");
+    assert.match(errTo.errors.ib_add_key, /timed out/i);
+
+    // 4) Label clash with different org refused
+    globalThis.fetch = async (url) => {
+      if (String(url).includes("/v1/me")) return new Response(JSON.stringify({ orgId: "org_brandnew" }), { status: 200 });
+      if (String(url).includes("/v1/orgs")) return new Response(JSON.stringify({ orgs: [{ id: "org_brandnew", name: "New" }] }), { status: 200 });
+      return new Response(JSON.stringify({ machines: 0, snapshots: 0, limits: { maxMachines: 1, maxSnapshots: 5, unlimited: [] } }), { status: 200 });
+    };
+    const clashRes = await (await handleAddModalSubmission(baseEnv, makeAddSubmit({ label: "e27" }))).json();
+    assert.equal(clashRes.response_action, "errors");
+    assert.match(clashRes.errors.ib_add_label, /already used/i);
+
+    // 5) One org success: saves encrypted key, clears cache, Working view, waitUntil creates webhook + tests + reconciles + views.update final view + actions_log
+    /** @type {any[]} */
+    const apiCalls = [];
+    /** @type {any} */
+    let updatedModal = null;
+    globalThis.fetch = async (url, init) => {
+      const u = String(url);
+      if (u.includes("/v1/me")) return new Response(JSON.stringify({ orgId: "org_new1", webhooksEnabled: true }), { status: 200 });
+      if (u.includes("/v1/orgs/org_new1/webhooks/wh_1/test")) {
+        apiCalls.push({ kind: "webhook_test", url: u });
+        return new Response(JSON.stringify({ id: "deliv_1" }), { status: 202 });
+      }
+      if (u.includes("/v1/orgs/org_new1/webhooks") && init?.method === "POST") {
+        apiCalls.push({ kind: "webhook_create", url: u, body: JSON.parse(String(init?.body ?? "{}")) });
+        return new Response(JSON.stringify({ id: "wh_1", secret: createdWhsec }), { status: 201 });
+      }
+      if (u.includes("/v1/orgs")) return new Response(JSON.stringify({ orgs: [{ id: "org_new1", name: "Fin", tier: "free", kind: "personal" }] }), { status: 200 });
+      if (u.includes("/v1/usage")) return new Response(JSON.stringify({ machines: 0, snapshots: 1, limits: { maxMachines: 1, maxSnapshots: 5, unlimited: [] } }), { status: 200 });
+      if (u.includes("/v1/machines")) {
+        apiCalls.push({ kind: "reconcile", url: u });
+        return new Response(JSON.stringify({ machines: [{ id: "m_fin1", name: "fin-box", state: "running" }] }), { status: 200 });
+      }
+      if (u === "https://slack.com/api/views.update") {
+        updatedModal = JSON.parse(String(init?.body ?? "{}"));
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      return new Response("not found", { status: 404 });
+    };
+
+    const bgPromises = [];
+    const okRes = await (await handleAddModalSubmission(baseEnv, makeAddSubmit({ label: "FIN", viewId: "V_FIN_1" }), "https://relay.example.com", { waitUntil: (p) => bgPromises.push(p) })).json();
+    assert.equal(okRes.response_action, "update");
+    assert.equal(okRes.view.callback_id, "ib_add_working");
+
+    // Cache cleared immediately: loadAccounts sees FIN right away
+    const immediateAccounts = await loadAccounts(baseEnv);
+    assert.equal(immediateAccounts.keys.org_new1, testApiKey);
+    assert.equal(immediateAccounts.orgNames.org_new1, "FIN");
+
+    await Promise.all(bgPromises);
+
+    // Verify webhook created with worker URL + events, secret encrypted in D1, test & reconcile called
+    const whCreate = apiCalls.find((c) => c.kind === "webhook_create");
+    assert.ok(whCreate);
+    assert.equal(whCreate.body.url, "https://relay.example.com/");
+    assert.ok(whCreate.body.events.includes("sandbox.created") && whCreate.body.events.includes("snapshot.deleted"));
+    assert.ok(apiCalls.some((c) => c.kind === "webhook_test"));
+    assert.ok(apiCalls.some((c) => c.kind === "reconcile"));
+
+    const savedRow = accountRows.get("org_new1");
+    assert.ok(savedRow);
+    assert.equal(savedRow.sort_order, 20);
+    assert.notEqual(savedRow.api_key_enc, testApiKey);
+    assert.notEqual(savedRow.whsec_enc, createdWhsec);
+    assert.equal(await decryptSecret(savedRow.whsec_enc, encKey), createdWhsec);
+    assert.equal(machineRows.get("m_fin1")?.name, "fin-box");
+
+    // Final modal view via views.update has no secrets and includes required fields
+    assert.ok(updatedModal);
+    assert.equal(updatedModal.view_id, "V_FIN_1");
+    const finalText = JSON.stringify(updatedModal.view);
+    assert.match(finalText, /FIN/);
+    assert.match(finalText, /org_new1/);
+    assert.match(finalText, /machines 0\/1, snapshots 1\/5/);
+    assert.match(finalText, /created/);
+    assert.match(finalText, /queued \(202\)/);
+    assert.match(finalText, /live in under a minute/i);
+    assert.ok(!finalText.includes(testApiKey));
+    assert.ok(!finalText.includes(createdWhsec));
+
+    // actions_log has account.add and NO secrets
+    const lastLog = actionLogs.at(-1);
+    assert.equal(lastLog[2], "account.add");
+    assert.equal(lastLog[3], "org_new1");
+    assert.equal(lastLog[5], "FIN");
+    assert.equal(lastLog[6], 1);
+    assert.ok(!JSON.stringify(lastLog).includes(testApiKey));
+    assert.ok(!JSON.stringify(lastLog).includes(createdWhsec));
+
+    // 6) Multiple ambiguous orgs -> ciphertext in private_metadata (no plaintext key!) -> pick org saves account
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes("/v1/me")) return new Response(JSON.stringify({}), { status: 200 });
+      if (u.includes("/v1/orgs/")) return new Response(JSON.stringify({ id: "wh_2", secret: createdWhsec }), { status: 201 });
+      if (u.includes("/v1/orgs")) return new Response(JSON.stringify({ orgs: [{ id: "org_p2", name: "Pers" }, { id: "org_w2", name: "Work" }] }), { status: 200 });
+      if (u.includes("/v1/usage")) return new Response(JSON.stringify({ machines: 0, snapshots: 0, limits: { maxMachines: 1, maxSnapshots: 5, unlimited: [] } }), { status: 200 });
+      if (u.includes("/v1/machines")) return new Response(JSON.stringify({ machines: [] }), { status: 200 });
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    };
+    const multiRes = await (await handleAddModalSubmission(baseEnv, makeAddSubmit({ label: "WORK2", viewId: "V_MULTI" }))).json();
+    assert.equal(multiRes.response_action, "update");
+    assert.equal(multiRes.view.callback_id, "ib_add_pick_org");
+    assert.ok(!multiRes.view.private_metadata.includes(testApiKey));
+
+    const pickRes = await (await handleAddPickOrgSubmission(baseEnv, {
+      type: "view_submission",
+      user: { id: "U1" },
+      view: {
+        id: "V_MULTI",
+        callback_id: "ib_add_pick_org",
+        private_metadata: multiRes.view.private_metadata,
+        state: { values: { ib_add_org: { org_id: { selected_option: { value: "org_w2" } } } } },
+      },
+    }, "https://relay.example.com")).json();
+    assert.equal(pickRes.response_action, "update");
+    assert.equal(pickRes.view.callback_id, "ib_add_working");
+    assert.equal(accountRows.get("org_w2")?.label, "WORK2");
+
+    // 7) Existing org confirm + rotation (keeps old whsec when none pasted & create=false)
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes("/v1/me")) return new Response(JSON.stringify({ orgId: "org_existing" }), { status: 200 });
+      if (u.includes("/v1/orgs")) return new Response(JSON.stringify({ orgs: [{ id: "org_existing", name: "E27" }] }), { status: 200 });
+      if (u.includes("/v1/usage")) return new Response(JSON.stringify({ machines: 1, snapshots: 2, limits: { maxMachines: 1, maxSnapshots: 5, unlimited: [] } }), { status: 200 });
+      return new Response("not found", { status: 404 });
+    };
+    const rotKey = "ibk_rotated_key_888";
+    const confirmPrompt = await (await handleAddModalSubmission(baseEnv, makeAddSubmit({ label: "E27", apiKey: rotKey, create: false, viewId: "V_ROT" }))).json();
+    assert.equal(confirmPrompt.response_action, "update");
+    assert.equal(confirmPrompt.view.callback_id, "ib_add_confirm");
+    assert.match(confirmPrompt.view.blocks[0].text.text, /org_existing.*already added as \*E27\*/);
+    assert.ok(!confirmPrompt.view.private_metadata.includes(rotKey));
+
+    globalThis.fetch = async (url) => {
+      if (String(url).includes("/v1/machines")) return new Response(JSON.stringify({ machines: [] }), { status: 200 });
+      if (String(url).includes("/v1/usage")) return new Response(JSON.stringify({ machines: 1, snapshots: 2, limits: { maxMachines: 1, maxSnapshots: 5, unlimited: [] } }), { status: 200 });
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    };
+    const rotDone = await (await handleAddConfirmReplaceSubmission(baseEnv, {
+      type: "view_submission",
+      user: { id: "U1" },
+      view: {
+        id: "V_ROT",
+        callback_id: "ib_add_confirm",
+        private_metadata: confirmPrompt.view.private_metadata,
+        state: { values: { ib_add_label: { label: { value: "E27" } } } },
+      },
+    }, "https://relay.example.com")).json();
+    assert.equal(rotDone.response_action, "update");
+    assert.equal(rotDone.view.callback_id, "ib_add_working");
+    assert.equal(await decryptSecret(accountRows.get("org_existing").api_key_enc, encKey), rotKey);
+    assert.equal(accountRows.get("org_existing").whsec_enc, existingWhsecEnc); // kept old whsec!
+    assert.equal(actionLogs.at(-1)[2], "account.rotate");
+
+    // 8) Webhook create 403 failure: account stays saved, manual steps shown
+    /** @type {any} */
+    let finalFailModal = null;
+    globalThis.fetch = async (url, init) => {
+      const u = String(url);
+      if (u.includes("/v1/me")) return new Response(JSON.stringify({ orgId: "org_whfail" }), { status: 200 });
+      if (u.includes("/v1/orgs/org_whfail/webhooks")) return new Response(JSON.stringify({ error: { code: "missing_scope" } }), { status: 403 });
+      if (u.includes("/v1/orgs")) return new Response(JSON.stringify({ orgs: [{ id: "org_whfail" }] }), { status: 200 });
+      if (u.includes("/v1/usage")) return new Response(JSON.stringify({ machines: 0, snapshots: 0, limits: { maxMachines: 1, maxSnapshots: 5, unlimited: [] } }), { status: 200 });
+      if (u.includes("/v1/machines")) return new Response(JSON.stringify({ machines: [] }), { status: 200 });
+      if (u === "https://slack.com/api/views.update") {
+        finalFailModal = JSON.parse(String(init?.body ?? "{}"));
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      return new Response("ok", { status: 200 });
+    };
+    const whFailKey = "ibk_wh_fail_key_555";
+    await handleAddModalSubmission(baseEnv, makeAddSubmit({ label: "WHFAIL", apiKey: whFailKey, create: true, viewId: "V_WHFAIL" }), "https://relay.example.com");
+    assert.ok(accountRows.has("org_whfail"));
+    assert.ok(finalFailModal);
+    const failText = JSON.stringify(finalFailModal.view);
+    assert.match(failText, /manual needed/i);
+    assert.match(failText, /machines:write/);
+
+    // Verify no secret ever hit console.log / console.error
+    const allLogsJoined = allConsole.join("\n");
+    assert.ok(!allLogsJoined.includes(testApiKey));
+    assert.ok(!allLogsJoined.includes(createdWhsec));
+    assert.ok(!allLogsJoined.includes(rotKey));
+    assert.ok(!allLogsJoined.includes(whFailKey));
+  } finally {
+    globalThis.fetch = origFetch;
+    console.log = origLog;
+    console.error = origErr;
   }
 });
