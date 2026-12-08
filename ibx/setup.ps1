@@ -253,9 +253,19 @@ function Install-RuntimeDependency {
             if ((Invoke-Native { & npm install -g instabox }) -ne 0) {
                 Write-Warning '[ibx-setup] Failed to install instabox CLI via npm.'
             } else {
-                $npmPrefix = (& npm prefix -g 2>$null)
+                $prevEap = $ErrorActionPreference
+                $ErrorActionPreference = 'Continue'
+                try {
+                    $npmPrefix = (& npm prefix -g 2>$null)
+                } finally {
+                    $ErrorActionPreference = $prevEap
+                }
                 if ($npmPrefix) {
-                    Add-SessionPath $npmPrefix.Trim()
+                    $prefixTrim = ([string]$npmPrefix).Trim()
+                    if ($prefixTrim) {
+                        Add-SessionPath $prefixTrim
+                        Add-SessionPath (Join-Path $prefixTrim 'bin')
+                    }
                 }
                 if ($env:APPDATA) {
                     Add-SessionPath (Join-Path $env:APPDATA 'npm')
