@@ -1,0 +1,75 @@
+display_information:
+  name: InstaBox Relay
+  description: InstaBox sandbox alerts, lifecycle controls, and D1 tracking in Slack.
+  background_color: "#1f2937"
+features:
+  bot_user:
+    display_name: InstaBox Relay
+    always_online: false
+  slash_commands:
+    - command: /menu
+      url: https://<your-worker-subdomain>.workers.dev/slack
+      description: Open the multi-account InstaBox control panel
+      should_escape: false
+    - command: /ssh
+      url: https://<your-worker-subdomain>.workers.dev/slack
+      description: Issue a 1h or 24h SSH token for selected accounts
+      should_escape: false
+    - command: /mstatus
+      url: https://<your-worker-subdomain>.workers.dev/slack
+      description: Check live machine status for selected or all accounts
+      should_escape: false
+    - command: /start
+      url: https://<your-worker-subdomain>.workers.dev/slack
+      description: Start stopped machines
+      should_escape: false
+    - command: /stop
+      url: https://<your-worker-subdomain>.workers.dev/slack
+      description: Stop running machines
+      should_escape: false
+    - command: /resume
+      url: https://<your-worker-subdomain>.workers.dev/slack
+      description: Resume paused machines
+      should_escape: false
+    - command: /wake
+      url: https://<your-worker-subdomain>.workers.dev/slack
+      description: Wake idle-suspended machines
+      should_escape: false
+    - command: /machines
+      url: https://<your-worker-subdomain>.workers.dev/slack
+      description: List tracked machines or sync from InstaBox API
+      usage_hint: "[refresh]"
+      should_escape: false
+    - command: /note
+      url: https://<your-worker-subdomain>.workers.dev/slack
+      description: Set project and purpose note on a machine
+      usage_hint: "[<account> [project=<name> |] <purpose>]"
+      should_escape: false
+    - command: /snap
+      url: https://<your-worker-subdomain>.workers.dev/slack
+      description: Save or delete machine snapshots
+      should_escape: false
+    - command: /create
+      url: https://<your-worker-subdomain>.workers.dev/slack
+      description: Create a new machine (blank or from snapshot)
+      should_escape: false
+    - command: /delete
+      url: https://<your-worker-subdomain>.workers.dev/slack
+      description: Permanently delete a machine
+      should_escape: false
+    - command: /add
+      url: https://<your-worker-subdomain>.workers.dev/slack
+      description: Add or rotate an InstaBox account in D1
+      should_escape: false
+oauth_config:
+  scopes:
+    bot:
+      - commands
+      - incoming-webhook
+settings:
+  interactivity:
+    is_enabled: true
+    request_url: https://<your-worker-subdomain>.workers.dev/slack
+  org_deploy_enabled: false
+  socket_mode_enabled: false
+  token_rotation_enabled: false
