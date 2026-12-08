@@ -1,7 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, Permissions};
-use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::OnceLock;
@@ -9,8 +7,9 @@ use std::sync::OnceLock;
 use anyhow::{anyhow, Result};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use tempfile::NamedTempFile;
 use tokio::process::Command;
+
+use crate::platform::{tokio_command, write_private_file_atomic};
 
 pub const CATALOG_SCHEMA_VERSION: u32 = 2;
 
@@ -147,19 +146,9 @@ pub fn load_cached_catalog(vault_dir: &Path) -> Option<CachedCatalog> {
 }
 
 pub fn save_cached_catalog(vault_dir: &Path, catalog: &CachedCatalog) -> Result<()> {
-    fs::create_dir_all(vault_dir)?;
-    fs::set_permissions(vault_dir, Permissions::from_mode(0o700))?;
     let path = catalog_path(vault_dir);
     let json = serde_json::to_string_pretty(catalog)? + "\n";
-    let mut tmp = NamedTempFile::new_in(vault_dir)?;
-    tmp.as_file()
-        .set_permissions(Permissions::from_mode(0o600))?;
-    tmp.write_all(json.as_bytes())?;
-    tmp.as_file().flush()?;
-    tmp.as_file().sync_all()?;
-    tmp.persist(&path).map_err(|e| anyhow!(e.error))?;
-    fs::set_permissions(&path, Permissions::from_mode(0o600))?;
-    Ok(())
+    write_private_file_atomic(&path, &json)
 }
 
 type BuiltinSpec = (
@@ -189,6 +178,14 @@ pub fn builtin_commands() -> Vec<CatalogCommand> {
             "Guided NEW account setup: add, webhook create, Worker D1 sync, /health wait & test",
             "",
             &["onboard"],
+        ),
+        (
+            "account import",
+            "account import <file.json> [--replace] [--dry-run]",
+            CommandCategory::Accounts,
+            "Bulk import accounts from a JSON file {\"NAME\":\"ibk_...\"}",
+            "account import accounts.json --dry-run",
+            &["import"],
         ),
         (
             "sync-to-worker",
@@ -890,7 +887,7 @@ pub fn parse_compact_subcommands(help_text: &str) -> BTreeMap<String, String> {
 }
 
 fn build_env_cmd(args: &[&str]) -> Command {
-    let mut cmd = Command::new("instabox");
+    let mut cmd = tokio_command("instabox");
     cmd.args(args)
         .env("INSTABOX_NO_TELEMETRY", "1")
         .env("INSTABOX_NO_UPDATE_CHECK", "1")

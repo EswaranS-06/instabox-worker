@@ -1,0 +1,61 @@
+name: ibx CI
+
+on:
+  push:
+    paths:
+      - "ibx/**"
+      - ".github/workflows/ibx.yml"
+  pull_request:
+    paths:
+      - "ibx/**"
+      - ".github/workflows/ibx.yml"
+  workflow_dispatch:
+
+jobs:
+  build-and-test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            artifact_name: ibx-linux-x86_64
+            bin_path: ibx/target/release/ibx
+          - os: windows-latest
+            artifact_name: ibx-windows-x86_64
+            bin_path: ibx/target/release/ibx.exe
+
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: ibx
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ibx
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Run clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run tests
+        run: cargo test
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Upload binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: ${{ matrix.bin_path }}
+          if-no-files-found: error

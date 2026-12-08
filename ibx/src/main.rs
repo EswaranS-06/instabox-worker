@@ -1,7 +1,10 @@
 use std::io::{self, Write};
-use std::os::unix::fs::PermissionsExt;
-use std::process::{Command as StdCommand, Stdio};
+use std::path::PathBuf;
+use std::process::Stdio;
 use std::time::{Duration, Instant};
+
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 
 use anyhow::Result;
 use crossterm::event::{Event, EventStream};
@@ -11,6 +14,9 @@ use crossterm::terminal::{
 };
 use futures::StreamExt;
 use ibx::app::{AppEvent, AppState};
+use ibx::import::run_bulk_import;
+use ibx::orgs::{build_http_client, DEFAULT_API_BASE};
+use ibx::platform::std_command;
 use ibx::ui;
 use ibx::vault::{default_vault_dir, Vault};
 use ratatui::backend::CrosstermBackend;
@@ -23,7 +29,7 @@ fn run_doctor() -> i32 {
     let mut ok = true;
     println!("ibx: {VERSION}");
 
-    let cli_out = StdCommand::new("instabox")
+    let cli_out = std_command("instabox")
         .args(["--quiet", "--version"])
         .env("INSTABOX_NO_TELEMETRY", "1")
         .env("INSTABOX_NO_UPDATE_CHECK", "1")
@@ -46,17 +52,24 @@ fn run_doctor() -> i32 {
 
     let dir = default_vault_dir();
     if dir.exists() {
-        let mode = std::fs::metadata(&dir)
-            .map(|m| m.permissions().mode() & 0o777)
-            .unwrap_or(0);
-        let dir_ok = mode == 0o700;
-        println!(
-            "vault dir ({}): mode {mode:#o} ({})",
-            dir.display(),
-            if dir_ok { "ok" } else { "WARN: expected 0o700" }
-        );
-        if !dir_ok {
-            ok = false;
+        #[cfg(unix)]
+        {
+            let mode = std::fs::metadata(&dir)
+                .map(|m| m.permissions().mode() & 0o777)
+                .unwrap_or(0);
+            let dir_ok = mode == 0o700;
+            println!(
+                "vault dir ({}): mode {mode:#o} ({})",
+                dir.display(),
+                if dir_ok { "ok" } else { "WARN: expected 0o700" }
+            );
+            if !dir_ok {
+                ok = false;
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            println!("vault dir ({}): exists (ok)", dir.display());
         }
     } else {
         println!("vault dir ({}): not initialized yet", dir.display());
@@ -65,16 +78,23 @@ fn run_doctor() -> i32 {
     for fname in ["vault.json", "master.key", "catalog.json", "history.json"] {
         let p = dir.join(fname);
         if p.exists() {
-            let mode = std::fs::metadata(&p)
-                .map(|m| m.permissions().mode() & 0o777)
-                .unwrap_or(0);
-            let f_ok = mode == 0o600;
-            println!(
-                "{fname}: mode {mode:#o} ({})",
-                if f_ok { "ok" } else { "FAIL: expected 0o600" }
-            );
-            if !f_ok {
-                ok = false;
+            #[cfg(unix)]
+            {
+                let mode = std::fs::metadata(&p)
+                    .map(|m| m.permissions().mode() & 0o777)
+                    .unwrap_or(0);
+                let f_ok = mode == 0o600;
+                println!(
+                    "{fname}: mode {mode:#o} ({})",
+                    if f_ok { "ok" } else { "FAIL: expected 0o600" }
+                );
+                if !f_ok {
+                    ok = false;
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                println!("{fname}: exists (ok)");
             }
         }
     }
@@ -102,7 +122,7 @@ fn run_interactive_passthrough(
     api_key: Option<&Zeroizing<String>>,
 ) -> Result<(i32, u64)> {
     let started = Instant::now();
-    let mut cmd = StdCommand::new("instabox");
+    let mut cmd = std_command("instabox");
     cmd.args(args)
         .env("INSTABOX_NO_TELEMETRY", "1")
         .env("INSTABOX_NO_UPDATE_CHECK", "1");
@@ -116,15 +136,62 @@ fn run_interactive_passthrough(
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let mut cli_args = std::env::args().skip(1);
-    if let Some(arg) = cli_args.next() {
-        match arg.as_str() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(first) = args.first() {
+        match first.as_str() {
             "--version" | "-V" => {
                 println!("ibx {VERSION}");
                 return Ok(());
             }
             "doctor" => {
                 std::process::exit(run_doctor());
+            }
+            "account" if args.get(1).map(String::as_str) == Some("import") => {
+                let mut file_path: Option<String> = None;
+                let mut replace = false;
+                let mut dry_run = false;
+                for arg in args.iter().skip(2) {
+                    match arg.as_str() {
+                        "--replace" => replace = true,
+                        "--dry-run" => dry_run = true,
+                        _ if arg.starts_with('-') => {
+                            eprintln!("Unknown flag: {arg}");
+                            eprintln!(
+                                "Usage: ibx account import <file.json> [--replace] [--dry-run]"
+                            );
+                            std::process::exit(2);
+                        }
+                        _ if file_path.is_none() => file_path = Some(arg.clone()),
+                        _ => {
+                            eprintln!("Unexpected argument: {arg}");
+                            std::process::exit(2);
+                        }
+                    }
+                }
+                let Some(path) = file_path else {
+                    eprintln!("Usage: ibx account import <file.json> [--replace] [--dry-run]");
+                    std::process::exit(2);
+                };
+                let mut vault = Vault::new(default_vault_dir());
+                let client = build_http_client()?;
+                let report = run_bulk_import(
+                    &mut vault,
+                    &PathBuf::from(path),
+                    DEFAULT_API_BASE,
+                    &client,
+                    10,
+                    replace,
+                    dry_run,
+                )
+                .await?;
+                for line in report.format_lines() {
+                    println!("{line}");
+                }
+                let (_, _, _, failed) = report.counts();
+                if failed > 0 {
+                    std::process::exit(1);
+                }
+                return Ok(());
             }
             _ => {}
         }

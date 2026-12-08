@@ -1,7 +1,5 @@
 use std::collections::BTreeMap;
-use std::fs::{self, Permissions};
-use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -14,16 +12,35 @@ use rand::RngCore;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tempfile::NamedTempFile;
 use zeroize::Zeroizing;
 
+use crate::platform::{ensure_private_dir, write_private_file_atomic};
 use crate::redact::{mask_key, redact};
 
 pub fn default_vault_dir() -> PathBuf {
-    dirs::home_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".config")
-        .join("ibx")
+    #[cfg(windows)]
+    {
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            if !appdata.is_empty() {
+                return PathBuf::from(appdata).join("ibx");
+            }
+        }
+        if let Some(cfg) = dirs::config_dir() {
+            return cfg.join("ibx");
+        }
+        return dirs::home_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("AppData")
+            .join("Roaming")
+            .join("ibx");
+    }
+    #[cfg(not(windows))]
+    {
+        dirs::home_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join(".config")
+            .join("ibx")
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -109,22 +126,8 @@ pub fn format_unix_utc(secs: u64) -> String {
     format!("{year:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}Z")
 }
 
-fn atomic_write_file(path: &Path, content: &str, mode: u32) -> Result<()> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| anyhow!("missing parent directory for {}", path.display()))?;
-    fs::create_dir_all(parent)?;
-    fs::set_permissions(parent, Permissions::from_mode(0o700))?;
-
-    let mut tmp = NamedTempFile::new_in(parent)?;
-    tmp.as_file()
-        .set_permissions(Permissions::from_mode(mode))?;
-    tmp.write_all(content.as_bytes())?;
-    tmp.as_file().flush()?;
-    tmp.as_file().sync_all()?;
-    tmp.persist(path).map_err(|e| anyhow!(e.error))?;
-    fs::set_permissions(path, Permissions::from_mode(mode))?;
-    Ok(())
+fn atomic_write_file(path: &Path, content: &str) -> Result<()> {
+    write_private_file_atomic(path, content)
 }
 
 fn decode_master_key(raw_b64: &str) -> Result<Zeroizing<[u8; 32]>> {
@@ -161,6 +164,10 @@ impl Vault {
         &self.dir
     }
 
+    pub fn clone_handle(&self) -> Self {
+        Self::with_master_key(self.dir.clone(), self.explicit_master_key_b64.clone())
+    }
+
     pub fn vault_path(&self) -> &Path {
         &self.vault_path
     }
@@ -170,9 +177,7 @@ impl Vault {
     }
 
     pub fn ensure_dir(&self) -> Result<()> {
-        fs::create_dir_all(&self.dir)?;
-        fs::set_permissions(&self.dir, Permissions::from_mode(0o700))?;
-        Ok(())
+        ensure_private_dir(&self.dir)
     }
 
     fn load_master_key(&self) -> Result<Zeroizing<[u8; 32]>> {
@@ -195,7 +200,7 @@ impl Vault {
         let mut raw_bytes = Zeroizing::new([0u8; 32]);
         rand::thread_rng().fill_bytes(&mut *raw_bytes);
         let b64 = Zeroizing::new(B64.encode(*raw_bytes));
-        atomic_write_file(&self.master_key_path, &format!("{}\n", *b64), 0o600)?;
+        atomic_write_file(&self.master_key_path, &format!("{}\n", *b64))?;
         Ok(raw_bytes)
     }
 
@@ -249,7 +254,7 @@ impl Vault {
                 extra: BTreeMap::new(),
             };
             let json = serde_json::to_string_pretty(&empty)? + "\n";
-            atomic_write_file(&self.vault_path, &json, 0o600)?;
+            atomic_write_file(&self.vault_path, &json)?;
             self.data = Some(empty);
             return Ok(());
         }
@@ -271,7 +276,7 @@ impl Vault {
     fn save_data(&mut self, data: VaultFile) -> Result<()> {
         self.ensure_dir()?;
         let json = serde_json::to_string_pretty(&data)? + "\n";
-        atomic_write_file(&self.vault_path, &json, 0o600)?;
+        atomic_write_file(&self.vault_path, &json)?;
         self.data = Some(data);
         Ok(())
     }
@@ -509,5 +514,87 @@ impl Vault {
         self.masked_cache
             .insert(account_id.to_string(), mask_key(&key));
         Ok(key)
+    }
+
+    /// Atomically add or replace multiple verified accounts in one vault write.
+    pub fn upsert_batch(
+        &mut self,
+        items: &[(String, Zeroizing<String>, String)],
+        replace: bool,
+    ) -> Result<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let mut data = self.ensure_loaded()?.clone();
+        let now = utc_now_iso();
+        let mut new_masks: Vec<(String, String)> = Vec::with_capacity(items.len());
+
+        for (name, key, org_id) in items {
+            let cleaned_name = Self::validate_name(name)?;
+            let cleaned_org = Self::validate_org_id(org_id)?;
+            let cleaned_key = Zeroizing::new(key.trim().to_string());
+            if cleaned_key.is_empty() {
+                return Err(anyhow!("API key cannot be empty"));
+            }
+            let key_enc = self.encrypt_key(&cleaned_key)?;
+            let masked = mask_key(&cleaned_key);
+            let chars: Vec<char> = cleaned_key.chars().collect();
+            let last4: String = if chars.len() >= 4 {
+                chars[chars.len() - 4..].iter().collect()
+            } else {
+                "****".to_string()
+            };
+
+            let lower = cleaned_name.to_lowercase();
+            let existing_idx = data.accounts.iter().position(|a| {
+                a.name.to_lowercase() == lower || a.org_id.as_deref() == Some(cleaned_org.as_str())
+            });
+
+            if let Some(idx) = existing_idx {
+                if !replace {
+                    continue;
+                }
+                let rec = &mut data.accounts[idx];
+                rec.name = cleaned_name;
+                rec.key_enc = key_enc;
+                rec.key_last4 = Some(last4);
+                rec.org_id = Some(cleaned_org);
+                rec.last_ok = Some(true);
+                rec.last_used = Some(now.clone());
+                new_masks.push((rec.id.clone(), masked));
+            } else {
+                let mut id_bytes = [0u8; 6];
+                rand::thread_rng().fill_bytes(&mut id_bytes);
+                let acc_id = format!(
+                    "acc_{}",
+                    id_bytes
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect::<String>()
+                );
+                let rec = AccountRecord {
+                    id: acc_id.clone(),
+                    name: cleaned_name,
+                    key_enc,
+                    key_last4: Some(last4),
+                    org_id: Some(cleaned_org),
+                    created_at: now.clone(),
+                    last_used: Some(now.clone()),
+                    last_ok: Some(true),
+                    extra: BTreeMap::new(),
+                };
+                data.accounts.push(rec);
+                if data.active_id.is_none() {
+                    data.active_id = Some(acc_id.clone());
+                }
+                new_masks.push((acc_id, masked));
+            }
+        }
+
+        self.save_data(data)?;
+        for (id, m) in new_masks {
+            self.masked_cache.insert(id, m);
+        }
+        Ok(())
     }
 }

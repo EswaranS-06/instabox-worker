@@ -1,7 +1,9 @@
 pub mod app;
 pub mod catalog;
 pub mod fuzzy;
+pub mod import;
 pub mod orgs;
+pub mod platform;
 pub mod redact;
 pub mod runner;
 pub mod ui;

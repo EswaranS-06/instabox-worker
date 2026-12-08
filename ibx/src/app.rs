@@ -17,6 +17,7 @@ use crate::catalog::{
     save_cached_catalog, ArgKind, CachedCatalog, CatalogCommand, CommandCategory, FlagSpec,
 };
 use crate::fuzzy::{filter_commands, filter_strings, make_matcher, HistoryStore, ScoredCommand};
+use crate::import::run_bulk_import;
 use crate::orgs::{
     build_http_client, format_account_add_card, resolve_org_with_fallback, worker_add_command,
     OrgInfo, OrgLookupResult, DEFAULT_API_BASE,
@@ -91,6 +92,12 @@ pub enum AppEvent {
         summary: String,
         notice: Option<String>,
     },
+    BulkImportDone {
+        lines: Vec<String>,
+        summary: String,
+        notice: Option<String>,
+        reload_vault: bool,
+    },
     RunInteractive {
         args: Vec<String>,
         api_key: Option<Zeroizing<String>>,
@@ -162,6 +169,14 @@ pub enum ModalState {
     AccountOrg {
         account_idx: usize,
         status: Option<String>,
+    },
+    ImportAccounts {
+        path: String,
+        replace: bool,
+        dry_run: bool,
+        focus_field: usize,
+        error: Option<String>,
+        running: bool,
     },
     OnboardConfirmWebhook {
         account_id: String,
@@ -1094,6 +1109,27 @@ impl AppState {
                 }
                 self.push_output(&summary);
             }
+            AppEvent::BulkImportDone {
+                lines,
+                summary,
+                notice,
+                reload_vault,
+            } => {
+                self.running_label = None;
+                self.cancel_tx = None;
+                self.modal = ModalState::None;
+                if reload_vault {
+                    let _ = self.vault.load();
+                    self.reload_accounts();
+                }
+                for line in lines {
+                    self.push_output(&line);
+                }
+                self.last_command_summary = summary;
+                if let Some(n) = notice {
+                    self.status_notice = Some(n);
+                }
+            }
             other @ (AppEvent::RunInteractive { .. } | AppEvent::Osc52Copy(_) | AppEvent::Quit) => {
                 return Some(other);
             }
@@ -1510,6 +1546,25 @@ impl AppState {
 
     pub fn submit_palette(&mut self) {
         let trimmed = self.input.trim().to_string();
+        if trimmed == "account import" || trimmed.starts_with("account import ") {
+            let rest = trimmed.strip_prefix("account import").unwrap_or("").trim();
+            self.input.clear();
+            self.recompute_palette();
+            self.history
+                .record_command(self.vault.dir(), "account import", &trimmed);
+            if rest.is_empty() {
+                self.open_import_modal();
+            } else {
+                match parse_import_cli_args(rest) {
+                    Ok((path, replace, dry_run)) => self.start_bulk_import(path, replace, dry_run),
+                    Err(e) => {
+                        self.push_output(&format!("account import error: {e}"));
+                        self.status_notice = Some(e);
+                    }
+                }
+            }
+            return;
+        }
         if self.filtered.is_empty() {
             if trimmed.is_empty() {
                 return;
@@ -1608,6 +1663,9 @@ impl AppState {
                     verifying: false,
                     failed_once: false,
                 };
+            }
+            "account import" => {
+                self.open_import_modal();
             }
             "account onboard" => {
                 self.pending_onboard = true;
@@ -2288,6 +2346,66 @@ impl AppState {
                     _ => {}
                 }
             }
+            ModalState::ImportAccounts {
+                path,
+                replace,
+                dry_run,
+                focus_field,
+                error,
+                running,
+            } => {
+                if *running {
+                    if key.code == KeyCode::Esc {
+                        self.modal = ModalState::None;
+                    }
+                    return;
+                }
+                match key.code {
+                    KeyCode::Esc => {
+                        self.modal = ModalState::None;
+                        self.status_notice = Some("Cancelled".to_string());
+                    }
+                    KeyCode::Tab | KeyCode::Down => {
+                        *focus_field = (*focus_field + 1) % 3;
+                    }
+                    KeyCode::BackTab | KeyCode::Up => {
+                        *focus_field = if *focus_field == 0 {
+                            2
+                        } else {
+                            *focus_field - 1
+                        };
+                    }
+                    KeyCode::Char(' ') if *focus_field == 1 => {
+                        *replace = !*replace;
+                    }
+                    KeyCode::Char(' ') if *focus_field == 2 => {
+                        *dry_run = !*dry_run;
+                    }
+                    KeyCode::Backspace if *focus_field == 0 => {
+                        path.pop();
+                        *error = None;
+                    }
+                    KeyCode::Char(c)
+                        if *focus_field == 0 && !key.modifiers.contains(KeyModifiers::CONTROL) =>
+                    {
+                        path.push(c);
+                        *error = None;
+                    }
+                    KeyCode::Enter => {
+                        let cleaned = path.trim().trim_matches('"').trim_matches('\'').to_string();
+                        if cleaned.is_empty() {
+                            *error = Some("JSON file path is required.".to_string());
+                            return;
+                        }
+                        let rep = *replace;
+                        let dry = *dry_run;
+                        *running = true;
+                        *error = None;
+                        self.start_bulk_import(cleaned, rep, dry);
+                    }
+                    _ => {}
+                }
+            }
             ModalState::OnboardConfirmWebhook {
                 account_id,
                 account_name,
@@ -2564,6 +2682,106 @@ impl AppState {
             },
         }
     }
+
+    fn open_import_modal(&mut self) {
+        self.modal = ModalState::ImportAccounts {
+            path: String::new(),
+            replace: false,
+            dry_run: false,
+            focus_field: 0,
+            error: None,
+            running: false,
+        };
+    }
+
+    fn start_bulk_import(&mut self, path: String, replace: bool, dry_run: bool) {
+        let mut vault = self.vault.clone_handle();
+        let api_base = self.api_base_url.clone();
+        let client = self.http_client.clone();
+        let max_retry = self.max_retry_wait_secs;
+        let tx = self.tx.clone();
+        self.running_label = Some(format!("account import {path}"));
+        self.push_output(&format!(
+            "> account import {}{}{}",
+            path,
+            if replace { " --replace" } else { "" },
+            if dry_run { " --dry-run" } else { "" }
+        ));
+        tokio::spawn(async move {
+            let p = PathBuf::from(&path);
+            match run_bulk_import(
+                &mut vault, &p, &api_base, &client, max_retry, replace, dry_run,
+            )
+            .await
+            {
+                Ok(report) => {
+                    let (added, replaced, skipped, failed) = report.counts();
+                    let lines = report.format_lines();
+                    let summary = format!(
+                        "account import{}: {added} added, {replaced} replaced, {skipped} skipped, {failed} failed",
+                        if dry_run { " (dry-run)" } else { "" }
+                    );
+                    let _ = tx.send(AppEvent::BulkImportDone {
+                        lines,
+                        summary: summary.clone(),
+                        notice: Some(summary),
+                        reload_vault: !dry_run && (added + replaced > 0),
+                    });
+                }
+                Err(e) => {
+                    let msg = format!("account import failed: {e}");
+                    let _ = tx.send(AppEvent::BulkImportDone {
+                        lines: vec![msg.clone()],
+                        summary: msg.clone(),
+                        notice: Some(msg),
+                        reload_vault: false,
+                    });
+                }
+            }
+        });
+    }
+}
+
+fn parse_import_cli_args(raw: &str) -> std::result::Result<(String, bool, bool), String> {
+    let mut tokens: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    for ch in raw.chars() {
+        match (quote, ch) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), c) => cur.push(c),
+            (None, '"' | '\'') => quote = Some(ch),
+            (None, c) if c.is_whitespace() => {
+                if !cur.is_empty() {
+                    tokens.push(std::mem::take(&mut cur));
+                }
+            }
+            (None, c) => cur.push(c),
+        }
+    }
+    if quote.is_some() {
+        return Err("Unterminated quote in file path".to_string());
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+
+    let mut path: Option<String> = None;
+    let mut replace = false;
+    let mut dry_run = false;
+    for tok in tokens {
+        match tok.as_str() {
+            "--replace" => replace = true,
+            "--dry-run" => dry_run = true,
+            t if t.starts_with('-') => return Err(format!("Unknown flag: {t}")),
+            _ if path.is_none() => path = Some(tok),
+            _ => return Err(format!("Unexpected argument: {tok}")),
+        }
+    }
+    let Some(p) = path else {
+        return Err("Missing JSON file path".to_string());
+    };
+    Ok((p, replace, dry_run))
 }
 
 fn format_flag_suggestion(f: &FlagSpec) -> String {

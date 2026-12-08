@@ -769,6 +769,70 @@ fn render_modal(f: &mut Frame, area: Rect, state: &AppState) {
             );
             f.render_widget(p, rect);
         }
+        ModalState::ImportAccounts {
+            path,
+            replace,
+            dry_run,
+            focus_field,
+            error,
+            running,
+        } => {
+            let rect = centered_rect(76, 14, area);
+            f.render_widget(Clear, rect);
+            let f0 = if *focus_field == 0 { ">" } else { " " };
+            let f1 = if *focus_field == 1 { ">" } else { " " };
+            let f2 = if *focus_field == 2 { ">" } else { " " };
+            let rep_mark = if *replace { "x" } else { " " };
+            let dry_mark = if *dry_run { "x" } else { " " };
+            let mut lines = vec![
+                Line::raw("JSON format: {\"E02\":\"ibk_...\",\"E27\":\"ibk_...\"}"),
+                Line::raw(""),
+                Line::styled(
+                    format!("{f0} File path : {path}"),
+                    if *focus_field == 0 {
+                        Style::default().fg(Color::Yellow)
+                    } else {
+                        Style::default()
+                    },
+                ),
+                Line::styled(
+                    format!("{f1} [{rep_mark}] --replace (overwrite existing name/org_id)"),
+                    if *focus_field == 1 {
+                        Style::default().fg(Color::Yellow)
+                    } else {
+                        Style::default()
+                    },
+                ),
+                Line::styled(
+                    format!("{f2} [{dry_mark}] --dry-run (verify only, do not write vault)"),
+                    if *focus_field == 2 {
+                        Style::default().fg(Color::Yellow)
+                    } else {
+                        Style::default()
+                    },
+                ),
+                Line::raw(""),
+            ];
+            if *running {
+                lines.push(Line::styled(
+                    "Verifying keys and importing...",
+                    Style::default().fg(Color::Cyan),
+                ));
+            } else if let Some(err) = error {
+                lines.push(Line::styled(err.clone(), Style::default().fg(Color::Red)));
+            }
+            lines.push(Line::styled(
+                "Tab/Arrows move | Space toggle | Enter import | Esc cancel",
+                Style::default().fg(Color::DarkGray),
+            ));
+            let p = Paragraph::new(Text::from(lines)).block(
+                Block::default()
+                    .title(" Bulk Account Import ")
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(Color::Cyan)),
+            );
+            f.render_widget(p, rect);
+        }
         ModalState::OnboardConfirmWebhook {
             account_name,
             org_id,

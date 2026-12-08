@@ -8,6 +8,7 @@ use tokio::process::Command;
 use tokio::sync::mpsc::UnboundedSender;
 use zeroize::Zeroizing;
 
+use crate::platform::{is_process_alive, terminate_process, tokio_command};
 use crate::redact::redact_with_extra;
 
 #[derive(Debug, Clone)]
@@ -64,7 +65,7 @@ pub fn build_instabox_command(
     api_key: Option<&str>,
     quiet_discovery: bool,
 ) -> Command {
-    let mut cmd = Command::new("instabox");
+    let mut cmd = tokio_command("instabox");
     if quiet_discovery {
         cmd.arg("--quiet");
     }
@@ -390,19 +391,15 @@ pub async fn run_streaming_command(
         tokio::select! {
             _ = &mut cancel_rx, if !cancelled => {
                 cancelled = true;
-                let _ = tx.send(RunnerEvent::OutputLine("^C sending SIGINT...".to_string()));
+                let _ = tx.send(RunnerEvent::OutputLine("^C interrupting process...".to_string()));
                 if let Some(p) = pid {
-                    unsafe {
-                        libc::kill(p as i32, libc::SIGINT);
-                    }
+                    terminate_process(p, false);
                     let tx_kill = tx.clone();
                     tokio::spawn(async move {
                         tokio::time::sleep(Duration::from_secs(2)).await;
-                        unsafe {
-                            if libc::kill(p as i32, 0) == 0 {
-                                let _ = tx_kill.send(RunnerEvent::OutputLine("Escalating to SIGKILL...".to_string()));
-                                libc::kill(p as i32, libc::SIGKILL);
-                            }
+                        if is_process_alive(p) {
+                            let _ = tx_kill.send(RunnerEvent::OutputLine("Escalating to force kill...".to_string()));
+                            terminate_process(p, true);
                         }
                     });
                 }

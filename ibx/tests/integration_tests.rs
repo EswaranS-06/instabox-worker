@@ -1,5 +1,8 @@
 use std::collections::BTreeMap;
-use std::fs::{self, Permissions};
+use std::fs;
+#[cfg(unix)]
+use std::fs::Permissions;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::OnceLock;
@@ -22,6 +25,7 @@ use ibx::catalog::{
     CommandCategory, CATALOG_SCHEMA_VERSION,
 };
 use ibx::fuzzy::{filter_commands, make_matcher, HistoryStore};
+use ibx::import::{parse_import_file, run_bulk_import, ImportRowStatus};
 use ibx::orgs::{
     build_http_client, fetch_orgs_http, format_account_add_card, resolve_org_with_fallback,
     worker_add_command, OrgLookupSource,
@@ -70,6 +74,7 @@ fn vault_python_compat_vector_and_unknown_fields() {
     let tmp = TempDir::new().unwrap();
     let vdir = tmp.path().join("ibx");
     fs::create_dir_all(&vdir).unwrap();
+    #[cfg(unix)]
     fs::set_permissions(&vdir, Permissions::from_mode(0o700)).unwrap();
 
     // Exact ciphertext produced by ~/ibx-tui Python Vault with fake key `ibk_fake_compat_vector_9876`.
@@ -94,6 +99,7 @@ fn vault_python_compat_vector_and_unknown_fields() {
         serde_json::to_string_pretty(&compat_json).unwrap(),
     )
     .unwrap();
+    #[cfg(unix)]
     fs::set_permissions(vdir.join("vault.json"), Permissions::from_mode(0o600)).unwrap();
 
     let mk = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=".to_string();
@@ -117,6 +123,7 @@ fn vault_python_compat_vector_and_unknown_fields() {
         saved_raw["accounts"][0]["custom_acct_meta"]["note"],
         "preserve"
     );
+    #[cfg(unix)]
     assert_eq!(
         fs::metadata(vdir.join("vault.json"))
             .unwrap()
@@ -143,26 +150,29 @@ fn vault_atomic_write_permissions_and_lifecycle() {
     let mut vault = Vault::new(vdir.clone());
     vault.load().unwrap();
 
-    assert_eq!(
-        fs::metadata(&vdir).unwrap().permissions().mode() & 0o777,
-        0o700
-    );
-    assert_eq!(
-        fs::metadata(vdir.join("master.key"))
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777,
-        0o600
-    );
-    assert_eq!(
-        fs::metadata(vdir.join("vault.json"))
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777,
-        0o600
-    );
+    #[cfg(unix)]
+    {
+        assert_eq!(
+            fs::metadata(&vdir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(vdir.join("master.key"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(vdir.join("vault.json"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
 
     let a1 = vault
         .add("First", "ibk_first_1111", None, true, None)
@@ -805,9 +815,67 @@ esac
 "#,
         log_path.display()
     );
-    let bin = dir.join("instabox");
-    fs::write(&bin, script).unwrap();
-    fs::set_permissions(&bin, Permissions::from_mode(0o755)).unwrap();
+    #[cfg(unix)]
+    {
+        let bin = dir.join("instabox");
+        fs::write(&bin, script).unwrap();
+        fs::set_permissions(&bin, Permissions::from_mode(0o755)).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        let _ = script;
+        let cmd_script = format!(
+            r#"@echo off
+setlocal enabledelayedexpansion
+>> "{log}" echo KEY=%INSTABOX_API_KEY% ARGS=%*
+if "%1"=="--quiet" shift
+if "%1"=="--version" (
+  echo instabox 0.8.499-fake
+  exit /b 0
+)
+if "%1"=="__complete" (
+  echo ls
+  echo rm
+  echo ssh
+  echo usage
+  echo whoami
+  echo webhooks
+  exit /b 0
+)
+if "%1"=="whoami" (
+  echo !INSTABOX_API_KEY! | findstr /C:"bad" >nul && (
+    echo {{"error":{{"code":"invalid_key","message":"rejected !INSTABOX_API_KEY!"}}}}
+    exit /b 3
+  )
+  echo !INSTABOX_API_KEY! | findstr /C:"org2" >nul && (
+    echo {{"userId":42,"login":"eswaran","org":{{"id":"org_other2","name":"WS2","tier":"pro","kind":"workspace"}}}}
+    exit /b 0
+  )
+  echo !INSTABOX_API_KEY! | findstr /C:"multi" >nul && (
+    echo {{"userId":42,"login":"eswaran","orgId":"org_ws2"}}
+    exit /b 0
+  )
+  echo {{"userId":42,"login":"eswaran","org":{{"id":"org_1","name":"E27","tier":"free","kind":"personal"}}}}
+  exit /b 0
+)
+if "%1"=="usage" (
+  echo {{"machines":1,"snapshots":3,"allocatedDiskGiB":20,"limits":{{"maxMachines":1,"maxSnapshots":5,"maxStoredGiB":200}}}}
+  exit /b 0
+)
+if "%1"=="ls" (
+  echo {{"machines":[{{"id":"m_box1","name":"dev-box","state":"running","vcpus":4,"memMiB":8192}}]}}
+  exit /b 0
+)
+if "%1"=="rm" (
+  echo deleted %2 using !INSTABOX_API_KEY!
+  exit /b 0
+)
+echo ok %*
+"#,
+            log = log_path.display()
+        );
+        fs::write(dir.join("instabox.cmd"), cmd_script).unwrap();
+    }
 }
 
 #[tokio::test]
@@ -1250,6 +1318,7 @@ async fn tui_accounts_grouped_aliases_multi_org_pick_rotate_confirm_org_remove_a
         "accounts": []
     });
     fs::write(vdir.join("vault.json"), seed_vault.to_string()).unwrap();
+    #[cfg(unix)]
     fs::set_permissions(vdir.join("vault.json"), Permissions::from_mode(0o600)).unwrap();
 
     let server = MockServer::start().await;
@@ -1815,12 +1884,14 @@ esac
 "#,
         cli_log.display()
     );
-    let ibx_bin = bin_dir.join("instabox");
-    fs::write(&ibx_bin, ibx_script).unwrap();
-    fs::set_permissions(&ibx_bin, Permissions::from_mode(0o755)).unwrap();
+    #[cfg(unix)]
+    {
+        let ibx_bin = bin_dir.join("instabox");
+        fs::write(&ibx_bin, ibx_script).unwrap();
+        fs::set_permissions(&ibx_bin, Permissions::from_mode(0o755)).unwrap();
 
-    let node_script = format!(
-        r#"#!/usr/bin/env bash
+        let node_script = format!(
+            r#"#!/usr/bin/env bash
 set -euo pipefail
 LOG="{}"
 printf "CWD=%s|ARGS=%s|ORG_ID=%s|LABEL=%s|API_KEY=%s|WHSEC=%s|ENC=%s|CF_TOK=%s|CF_ACC=%s\n" \
@@ -1829,11 +1900,62 @@ printf "CWD=%s|ARGS=%s|ORG_ID=%s|LABEL=%s|API_KEY=%s|WHSEC=%s|ENC=%s|CF_TOK=%s|C
 # Deliberately echo secrets so we prove ibx redacts all secrets from node stdout!
 echo "Upserted ${{ORG_ID:-}} (${{LABEL:-}}) key=${{API_KEY:-}} wh=${{WHSEC:-}} ENCRYPTION_KEY=${{ENCRYPTION_KEY:-}} CLOUDFLARE_API_TOKEN=${{CLOUDFLARE_API_TOKEN:-}}"
 "#,
-        node_log.display()
-    );
-    let node_bin = bin_dir.join("node");
-    fs::write(&node_bin, node_script).unwrap();
-    fs::set_permissions(&node_bin, Permissions::from_mode(0o755)).unwrap();
+            node_log.display()
+        );
+        let node_bin = bin_dir.join("node");
+        fs::write(&node_bin, node_script).unwrap();
+        fs::set_permissions(&node_bin, Permissions::from_mode(0o755)).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        let _ = ibx_script;
+        let ibx_cmd = format!(
+            r#"@echo off
+>> "{log}" echo KEY=%INSTABOX_API_KEY% ARGS=%*
+if "%1"=="--quiet" shift
+if "%1"=="--version" (
+  echo instabox 0.8.499-fake
+  exit /b 0
+)
+if "%1"=="whoami" (
+  echo {{"userId":7,"login":"eswaran","org":{{"id":"org_onboard42","name":"E42","tier":"free","kind":"personal"}}}}
+  exit /b 0
+)
+if "%1"=="usage" (
+  echo {{"machines":0,"snapshots":1,"allocatedDiskGiB":0,"limits":{{"maxMachines":1,"maxSnapshots":5,"maxStoredGiB":200}}}}
+  exit /b 0
+)
+if "%1"=="ls" (
+  echo {{"machines":[]}}
+  exit /b 0
+)
+if "%1"=="webhooks" (
+  if "%2"=="create" (
+    echo {{"id":"wh_new99","orgId":"org_onboard42","url":"https://worker.example/","enabled":true,"secret":"whsec_FAKE_SIGNING_SECRET_9999"}}
+    exit /b 0
+  )
+  if "%2"=="test" (
+    echo {{"delivered":true,"webhookId":"wh_new99","secretHint":"whsec_FAKE_SIGNING_SECRET_9999"}}
+    exit /b 0
+  )
+  echo {{"webhooks":[]}}
+  exit /b 0
+)
+echo ok %*
+"#,
+            log = cli_log.display()
+        );
+        fs::write(bin_dir.join("instabox.cmd"), ibx_cmd).unwrap();
+
+        let node_cmd = format!(
+            r#"@echo off
+>> "{log}" echo CWD=%CD%^|ARGS=%*^|ORG_ID=%ORG_ID%^|LABEL=%LABEL%^|API_KEY=%API_KEY%^|WHSEC=%WHSEC%^|ENC=%ENCRYPTION_KEY%^|CF_TOK=%CLOUDFLARE_API_TOKEN%^|CF_ACC=%CLOUDFLARE_ACCOUNT_ID%
+echo Upserted %ORG_ID% (%LABEL%) key=%API_KEY% wh=%WHSEC% ENCRYPTION_KEY=%ENCRYPTION_KEY% CLOUDFLARE_API_TOKEN=%CLOUDFLARE_API_TOKEN%
+"#,
+            log = node_log.display()
+        );
+        fs::write(bin_dir.join("node.cmd"), node_cmd).unwrap();
+    }
 }
 
 async fn pump_until_worker_done(app: &mut AppState) -> String {
@@ -2180,4 +2302,242 @@ async fn phase3_missing_env_stops_and_non_increasing_health_stops_without_webhoo
     let cli_after = fs::read_to_string(&cli_log).unwrap();
     assert!(cli_after.contains("webhooks create"));
     assert!(!cli_after.contains("webhooks test"));
+}
+
+#[test]
+fn bulk_import_validation_no_echo_and_duplicates() {
+    let tmp = TempDir::new().unwrap();
+
+    // 1) Invalid JSON must not echo file contents or keys
+    let bad_json = tmp.path().join("bad.json");
+    fs::write(&bad_json, r#"{"E02": "ibk_secret_should_not_echo" "#).unwrap();
+    let err = parse_import_file(&bad_json).unwrap_err().to_string();
+    assert!(!err.contains("ibk_secret_should_not_echo"));
+    assert!(err.contains("Invalid JSON"));
+
+    // 2) Non-object JSON rejected
+    let arr_json = tmp.path().join("arr.json");
+    fs::write(&arr_json, r#"["ibk_12345"]"#).unwrap();
+    assert!(parse_import_file(&arr_json).is_err());
+
+    // 3) Bad prefix rejected
+    let bad_prefix = tmp.path().join("prefix.json");
+    fs::write(&bad_prefix, r#"{"E02": "not_ibk_key"}"#).unwrap();
+    assert!(parse_import_file(&bad_prefix)
+        .unwrap_err()
+        .to_string()
+        .contains("ibk_"));
+
+    // 4) Duplicate keys rejected without echoing key
+    let dup_key = tmp.path().join("dup_key.json");
+    fs::write(
+        &dup_key,
+        r#"{"E02": "ibk_dup_secret_9999", "E27": "ibk_dup_secret_9999"}"#,
+    )
+    .unwrap();
+    let dup_err = parse_import_file(&dup_key).unwrap_err().to_string();
+    assert!(dup_err.contains("Duplicate API key"));
+    assert!(!dup_err.contains("ibk_dup_secret_9999"));
+
+    // 5) Duplicate case-insensitive names rejected
+    let dup_name = tmp.path().join("dup_name.json");
+    fs::write(
+        &dup_name,
+        r#"{"E02": "ibk_one_1111", "e02": "ibk_two_2222"}"#,
+    )
+    .unwrap();
+    assert!(parse_import_file(&dup_name)
+        .unwrap_err()
+        .to_string()
+        .contains("Duplicate account name"));
+}
+
+#[tokio::test]
+async fn bulk_import_parallel_429_skip_replace_dry_run_and_atomic_save() {
+    let tmp = TempDir::new().unwrap();
+    let vdir = tmp.path().join("vault");
+    let mut vault = Vault::new(vdir);
+    vault.load().unwrap();
+    vault
+        .add(
+            "KeepMe",
+            "ibk_keep_0000",
+            Some("org_keep"),
+            true,
+            Some(true),
+        )
+        .unwrap();
+    vault
+        .add(
+            "Existing",
+            "ibk_exist_0000",
+            Some("org_exist"),
+            false,
+            Some(true),
+        )
+        .unwrap();
+
+    let server = MockServer::start().await;
+    // Existing org -> skipped unless --replace
+    Mock::given(method("GET"))
+        .and(path("/v1/orgs"))
+        .and(header("X-API-Key", "ibk_new_exist_1111"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "orgs": [{"id": "org_exist", "name": "Existing", "tier": "free", "kind": "personal"}]
+        })))
+        .mount(&server)
+        .await;
+
+    // 429 on first attempt, 200 on retry
+    Mock::given(method("GET"))
+        .and(path("/v1/orgs"))
+        .and(header("X-API-Key", "ibk_retry_429_2222"))
+        .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "0"))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/orgs"))
+        .and(header("X-API-Key", "ibk_retry_429_2222"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "orgs": [{"id": "org_a1", "name": "A1", "tier": "free", "kind": "personal"}]
+        })))
+        .mount(&server)
+        .await;
+
+    // Multiple valid accounts
+    for (suffix, org) in [("3333", "org_a2"), ("4444", "org_a3"), ("5555", "org_a4")] {
+        Mock::given(method("GET"))
+            .and(path("/v1/orgs"))
+            .and(header("X-API-Key", format!("ibk_ok_{suffix}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "orgs": [{"id": org, "name": org, "tier": "free", "kind": "personal"}]
+            })))
+            .mount(&server)
+            .await;
+    }
+
+    // One bad key that fails (must not stop others)
+    Mock::given(method("GET"))
+        .and(path("/v1/orgs"))
+        .and(header("X-API-Key", "ibk_bad_6666"))
+        .respond_with(ResponseTemplate::new(401))
+        .mount(&server)
+        .await;
+
+    let acc_file = tmp.path().join("accounts_batch.json");
+    fs::write(
+        &acc_file,
+        serde_json::to_string_pretty(&json!({
+            "Existing": "ibk_new_exist_1111",
+            "RetryBox": "ibk_retry_429_2222",
+            "Box2": "ibk_ok_3333",
+            "Box3": "ibk_ok_4444",
+            "Box4": "ibk_ok_5555",
+            "BadBox": "ibk_bad_6666"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let client = build_http_client().unwrap();
+
+    // 1) --dry-run does not modify vault
+    let dry = run_bulk_import(
+        &mut vault,
+        &acc_file,
+        &server.uri(),
+        &client,
+        1,
+        false,
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(dry.counts(), (4, 0, 1, 1));
+    assert_eq!(vault.list().unwrap().len(), 2);
+    let dry_text = dry.format_lines().join("\n");
+    assert!(dry_text.contains("would add"));
+    assert!(dry_text.contains("Reminder: delete"));
+    assert!(!dry_text.contains("ibk_"));
+
+    // 2) Real import without --replace: adds 4, skips Existing, fails BadBox, keeps KeepMe
+    let real = run_bulk_import(
+        &mut vault,
+        &acc_file,
+        &server.uri(),
+        &client,
+        1,
+        false,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(real.counts(), (4, 0, 1, 1));
+    let listed = vault.list().unwrap();
+    assert_eq!(listed.len(), 6);
+    assert!(listed.iter().any(|a| a.name == "KeepMe"));
+    assert!(listed
+        .iter()
+        .any(|a| a.name == "RetryBox" && a.org_id.as_deref() == Some("org_a1")));
+
+    // 3) --replace overwrites Existing's key
+    let rep = run_bulk_import(
+        &mut vault,
+        &acc_file,
+        &server.uri(),
+        &client,
+        1,
+        true,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        rep.rows
+            .iter()
+            .find(|r| r.name == "Existing")
+            .unwrap()
+            .status,
+        ImportRowStatus::Replaced
+    );
+    let existing_id = vault
+        .list()
+        .unwrap()
+        .into_iter()
+        .find(|a| a.name == "Existing")
+        .unwrap()
+        .id;
+    assert_eq!(&*vault.get_key(&existing_id).unwrap(), "ibk_new_exist_1111");
+}
+
+#[tokio::test]
+async fn platform_find_executable_with_spaces_and_cmd() {
+    let _guard = path_lock().lock().await;
+    let tmp = TempDir::new().unwrap();
+    let spaced_dir = tmp.path().join("Program Tools");
+    fs::create_dir_all(&spaced_dir).unwrap();
+
+    #[cfg(unix)]
+    let expected = {
+        let p = spaced_dir.join("mytool");
+        fs::write(&p, "#!/bin/sh\necho ok\n").unwrap();
+        fs::set_permissions(&p, Permissions::from_mode(0o755)).unwrap();
+        p
+    };
+    #[cfg(windows)]
+    let expected = {
+        let p = spaced_dir.join("mytool.cmd");
+        fs::write(&p, "@echo off\r\necho ok\r\n").unwrap();
+        p
+    };
+
+    let orig_path = std::env::var_os("PATH");
+    std::env::set_var("PATH", &spaced_dir);
+    let found = ibx::platform::find_executable("mytool");
+    match orig_path {
+        Some(p) => std::env::set_var("PATH", p),
+        None => std::env::remove_var("PATH"),
+    }
+    assert_eq!(found, expected);
 }

@@ -6,9 +6,9 @@ use anyhow::{anyhow, Result};
 use reqwest::Client;
 use serde::Deserialize;
 use serde_json::Value;
-use tokio::process::Command;
 use zeroize::Zeroizing;
 
+use crate::platform::tokio_command;
 use crate::redact::{redact, redact_with_extra};
 
 pub const WORKER_CACHE_WAIT_SECS: u64 = 65;
@@ -224,7 +224,7 @@ pub async fn create_worker_webhook(
     }
     args.push("--json".to_string());
 
-    let output = Command::new("instabox")
+    let output = tokio_command("instabox")
         .args(&args)
         .env("INSTABOX_API_KEY", api_key)
         .env("INSTABOX_NO_TELEMETRY", "1")
@@ -296,7 +296,7 @@ pub async fn test_worker_webhook(
     extra_secrets: &[&str],
 ) -> Result<String> {
     let args = ["webhooks", "test", webhook_id, "--org", org_id, "--json"];
-    let output = Command::new("instabox")
+    let output = tokio_command("instabox")
         .args(args)
         .env("INSTABOX_API_KEY", api_key)
         .env("INSTABOX_NO_TELEMETRY", "1")
@@ -356,7 +356,7 @@ pub async fn run_worker_add_account(
         return Err(anyhow!("Worker script '{}' not found", script.display()));
     }
 
-    let output = Command::new("node")
+    let output = tokio_command("node")
         .args(["scripts/add-account.mjs"])
         .current_dir(worker_dir)
         .stdin(Stdio::null())

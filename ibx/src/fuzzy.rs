@@ -1,16 +1,14 @@
 use std::collections::BTreeMap;
-use std::fs::{self, Permissions};
-use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
+use std::fs;
 use std::path::{Path, PathBuf};
 
-use anyhow::{anyhow, Result};
+use anyhow::Result;
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 use serde::{Deserialize, Serialize};
-use tempfile::NamedTempFile;
 
 use crate::catalog::{CatalogCommand, CommandCategory};
+use crate::platform::write_private_file_atomic;
 use crate::redact::redact;
 
 const MAX_HISTORY: usize = 200;
@@ -58,18 +56,9 @@ impl HistoryStore {
     }
 
     pub fn save(&self, vault_dir: &Path) -> Result<()> {
-        fs::create_dir_all(vault_dir)?;
-        fs::set_permissions(vault_dir, Permissions::from_mode(0o700))?;
         let p = Self::path(vault_dir);
         let json = serde_json::to_string_pretty(self)? + "\n";
-        let mut tmp = NamedTempFile::new_in(vault_dir)?;
-        tmp.as_file()
-            .set_permissions(Permissions::from_mode(0o600))?;
-        tmp.write_all(json.as_bytes())?;
-        tmp.as_file().flush()?;
-        tmp.persist(&p).map_err(|e| anyhow!(e.error))?;
-        fs::set_permissions(&p, Permissions::from_mode(0o600))?;
-        Ok(())
+        write_private_file_atomic(&p, &json)
     }
 
     pub fn boost(&self, cmd_id: &str) -> u32 {

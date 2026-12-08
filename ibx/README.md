@@ -59,9 +59,28 @@ ibx doctor
 
 ---
 
+### Windows (Windows 10/11, PowerShell & Windows Terminal)
+
+Requirements:
+- Rust toolchain (`winget install Rustlang.Rustup` or from https://rustup.rs) + Visual Studio C++ Build Tools
+- Node.js (`winget install OpenJS.NodeJS.LTS`) and `npm install -g instabox` (`instabox.cmd` on `PATH`)
+
+Build & install in PowerShell:
+
+```powershell
+git clone --filter=blob:none --sparse https://github.com/EswaranS-06/instabox-worker.git
+cd instabox-worker
+git sparse-checkout set ibx
+cd ibx
+cargo install --path . --locked
+ibx doctor
+```
+
+Vault files on Windows are stored under `%APPDATA%\ibx` with user-only ACLs (`icacls`).
+
 ## Vault and Key Safety
 
-- **Location**: `~/.config/ibx/vault.json` (directory mode `0700`, files `0600`) encrypted with AES-256-GCM using `~/.config/ibx/master.key`.
+- **Location**: `~/.config/ibx/vault.json` on Linux/macOS (directory mode `0700`, files `0600`) or `%APPDATA%\ibx\vault.json` on Windows (user-only ACL via `icacls`), encrypted with AES-256-GCM using `master.key`.
 - **Never commit `vault.json` or `master.key`**: Both are gitignored in the repository root. Back up `master.key` safely; losing it makes `vault.json` unreadable.
 - **Memory & log redaction**: Keys are wrapped in `zeroize::Zeroizing<String>` and scrubbed by `src/redact.rs` (`ibk_...`, `whsec_...`, and sensitive env vars) before appearing in UI output, errors, or command history.
 
@@ -74,12 +93,33 @@ Inside the `ibx` TUI command palette:
 | Command | Action |
 |---|---|
 | `account add` | Prompt for account name and `ibk_...` key, verify org ID via `GET /v1/orgs` (with `whoami` fallback), and save to the local vault. |
+| `account import <file.json>` | Bulk import accounts from a JSON file (`{"NAME":"ibk_..."}`), supporting `--replace` and `--dry-run`. |
 | `account rotate` | Replace the active account's API key (warns if the new key resolves to a different `org_id`). |
 | `account remove` | Remove an account from the local vault. |
 | `account org` | Show or refresh the active account's resolved `org_id`. |
 | `account list` | List stored accounts and active selection. |
 | `account switch` (`Ctrl+A`) | Switch the active account used for `instabox` CLI commands. |
 | `account test` | Verify the active API key against InstaBox. |
+
+### Bulk Import (`account import`)
+
+Create a temporary JSON file (never commit it — `accounts*.json` is gitignored):
+
+```json
+{
+  "E02": "ibk_...",
+  "E27": "ibk_..."
+}
+```
+
+Preview with `--dry-run`, then import (or pass `--replace` to overwrite existing names/orgs):
+
+```bash
+ibx account import accounts.json --dry-run
+ibx account import accounts.json
+```
+
+You can also run `account import` from the TUI command palette (type `account import accounts.json` or select `account import` to open the import dialog). Delete the JSON file once imported.
 
 ---
 

@@ -2,6 +2,7 @@
 .env*
 *.secrets.json
 accounts.local.json
+accounts*.json
 node_modules
 .wrangler
 ibx/target/
