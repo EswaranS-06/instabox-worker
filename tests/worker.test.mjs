@@ -2951,3 +2951,140 @@ test("Step 2: Slack UI container cards, open panels, multi-card split, response_
     globalThis.fetch = origFetch;
   }
 });
+
+test("command-modals: submit validation, auth, stop confirm, and SSH modal-only privacy", async () => {
+  const env = {
+    PUBLIC_URL: "https://relay.example",
+    SLACK_SIGNING_SECRET: "slack_sec",
+    SLACK_BOT_TOKEN: "xoxb-test",
+    SLACK_URL: "https://hooks.slack.com/services/T1/B1/X1",
+    SLACK_ALLOWED_USERS: "U1",
+    SLACK_ALLOWED_CHANNEL: "C1",
+    INSTABOX_KEYS: JSON.stringify({ org_1: "ibk_1" }),
+    ORG_NAMES: JSON.stringify({ org_1: "E27" }),
+  };
+  resetAccountsCache();
+
+  const submitPayload = async (payloadObj) => {
+    const body = new URLSearchParams({ payload: JSON.stringify(payloadObj) }).toString();
+    /** @type {Promise<any>[]} */
+    const bg = [];
+    const res = await worker.fetch(
+      new Request("https://relay.example/slack", { method: "POST", headers: await signSlack(body, "slack_sec"), body }),
+      env,
+      { waitUntil(p) { bg.push(p); } }
+    );
+    return { res, bg };
+  };
+
+  // 1) Nothing selected -> response_action: errors
+  {
+    const { res } = await submitPayload({
+      type: "view_submission",
+      user: { id: "U1" },
+      view: {
+        id: "V1",
+        callback_id: "ib_cmd_modal",
+        private_metadata: JSON.stringify({ channelId: "C1", command: "/start" }),
+        state: { values: { ib_cmd_accounts: { ib_cmd_accounts_pick: { selected_options: [] } } } },
+      },
+    });
+    const data = await res.json();
+    assert.equal(data.response_action, "errors");
+    assert.match(data.errors.ib_cmd_accounts, /Select at least one account/);
+  }
+
+  // 2) Unauthorized user -> response_action: errors
+  {
+    const { res } = await submitPayload({
+      type: "view_submission",
+      user: { id: "U99" },
+      view: {
+        id: "V1",
+        callback_id: "ib_cmd_modal",
+        private_metadata: JSON.stringify({ channelId: "C1", command: "/start" }),
+        state: { values: { ib_cmd_accounts: { ib_cmd_accounts_pick: { selected_options: [{ value: "org_1" }] } } } },
+      },
+    });
+    const data = await res.json();
+    assert.equal(data.response_action, "errors");
+    assert.ok(data.errors.ib_cmd_accounts);
+  }
+
+  // 3) /stop -> second confirm view
+  {
+    const { res } = await submitPayload({
+      type: "view_submission",
+      user: { id: "U1" },
+      view: {
+        id: "V1",
+        callback_id: "ib_cmd_modal",
+        private_metadata: JSON.stringify({ channelId: "C1", command: "/stop" }),
+        state: { values: { ib_cmd_accounts: { ib_cmd_accounts_pick: { selected_options: [{ value: "org_1" }] } } } },
+      },
+    });
+    const data = await res.json();
+    assert.equal(data.response_action, "update");
+    assert.equal(data.view.callback_id, "ib_cmd_stop_confirm");
+    assert.equal(data.view.title.text, "Confirm Stop");
+  }
+
+  // 4) /ssh submit -> Working... immediately, views.update with SSH command, NEVER posted to SLACK_URL
+  {
+    const origFetch = globalThis.fetch;
+    /** @type {{ url: string, body: any }[]} */
+    const calls = [];
+    globalThis.fetch = async (url, init) => {
+      const u = String(url);
+      const b = init?.body ? JSON.parse(String(init.body)) : null;
+      calls.push({ url: u, body: b });
+      if (u.includes("slack.com/api/views.update")) {
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      if (!u.includes("slack.com")) {
+        return new Response(
+          JSON.stringify({
+            machines: [{ id: "m_1", name: "e27", state: "running" }],
+            data: [{ id: "sbx_1", name: "e27", state: "running" }],
+            items: [{ id: "sbx_1", name: "e27", state: "running" }],
+            sandboxes: [{ id: "sbx_1", name: "e27", state: "running" }],
+            command: "ssh root@1.2.3.4 -p 2222",
+            expiresAt: "2026-12-08T11:00:00Z",
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response("unexpected", { status: 500 });
+    };
+    try {
+      const { res, bg } = await submitPayload({
+        type: "view_submission",
+        user: { id: "U1" },
+        view: {
+          id: "V_SSH",
+          callback_id: "ib_cmd_modal",
+          private_metadata: JSON.stringify({ channelId: "C1", command: "/ssh" }),
+          state: {
+            values: {
+              ib_cmd_accounts: { ib_cmd_accounts_pick: { selected_options: [{ value: "org_1" }] } },
+              ib_cmd_ttl: { ib_cmd_ttl_pick: { selected_option: { value: "3600" } } },
+            },
+          },
+        },
+      });
+      const data = await res.json();
+      assert.equal(data.response_action, "update");
+      assert.match(data.view.blocks[0].text.text, /Working\.\.\./);
+      await Promise.all(bg);
+
+      const slackWebhookCalls = calls.filter((c) => c.url.includes("hooks.slack.com"));
+      assert.equal(slackWebhookCalls.length, 0);
+
+      const viewUpdate = calls.find((c) => c.url.includes("views.update"));
+      assert.ok(viewUpdate);
+      assert.match(JSON.stringify(viewUpdate.body.view), /ssh root@1\.2\.3\.4 -p 2222/);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  }
+});
