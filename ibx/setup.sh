@@ -5,6 +5,14 @@ set -euo pipefail
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/EswaranS-06/instabox-worker/main/ibx/setup.sh | bash
 
+_IBX_SETUP_TMP=""
+
+_ibx_cleanup() {
+  if [ -n "${_IBX_SETUP_TMP:-}" ] && [ -d "${_IBX_SETUP_TMP}" ]; then
+    rm -rf "${_IBX_SETUP_TMP}"
+  fi
+}
+
 main() {
   local repo="EswaranS-06/instabox-worker"
   local install_dir="${HOME}/.local/bin"
@@ -15,18 +23,12 @@ main() {
   local req_ref="${IBX_REF:-main}"
   local repo_url="${IBX_REPO_URL:-https://github.com/${repo}.git}"
   local api_url="${IBX_RELEASES_API_URL:-https://api.github.com/repos/${repo}/releases?per_page=20}"
-  local tmp_dir=""
 
   info() { printf '[ibx-setup] %s\n' "$*"; }
   warn() { printf '[ibx-setup] WARN: %s\n' "$*" >&2; }
   fail() { printf '[ibx-setup] ERROR: %s\n' "$*" >&2; return 1; }
 
-  cleanup() {
-    if [ -n "${tmp_dir}" ] && [ -d "${tmp_dir}" ]; then
-      rm -rf "${tmp_dir}"
-    fi
-  }
-  trap cleanup EXIT INT TERM
+  trap _ibx_cleanup EXIT INT TERM
 
   if [ "$(uname -s)" != "Linux" ]; then
     fail "This script is for Linux. Detected: $(uname -s)"
@@ -45,7 +47,8 @@ main() {
       ;;
   esac
 
-  tmp_dir="$(mktemp -d)"
+  _IBX_SETUP_TMP="$(mktemp -d)"
+  local tmp_dir="${_IBX_SETUP_TMP}"
 
   if pgrep -x ibx >/dev/null 2>&1; then
     warn "ibx is currently running; close running sessions after update to use the new binary."
@@ -125,7 +128,7 @@ main() {
     git clone --depth 1 --filter=blob:none --sparse --branch "${req_ref}" \
       "${repo_url}" "${src_dir}"
     git -C "${src_dir}" sparse-checkout set ibx
-    (cd "${src_dir}/ibx" && cargo build --release --locked)
+    (cd "${src_dir}/ibx" && cargo build --release)
     built_bin="${src_dir}/ibx/target/release/ibx"
   fi
 

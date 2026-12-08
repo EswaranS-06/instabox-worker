@@ -56,10 +56,10 @@ jobs:
           echo "IBX_BUILD_VERSION=${VER}" >> "$GITHUB_ENV"
 
       - name: Run tests
-        run: cargo test --locked
+        run: cargo test
 
       - name: Build release binary
-        run: cargo build --release --locked --target ${{ matrix.target }}
+        run: cargo build --release --target ${{ matrix.target }}
 
       - name: Verify binary version matches tag
         shell: bash

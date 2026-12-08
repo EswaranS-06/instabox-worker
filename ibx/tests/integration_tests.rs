@@ -907,7 +907,11 @@ async fn fake_cli_account_add_rotate_mismatch_remove_and_scrub() {
         .await;
 
     let orig_path = std::env::var("PATH").unwrap_or_default();
-    std::env::set_var("PATH", format!("{}:{orig_path}", fake_bin.display()));
+    let joined = std::env::join_paths(
+        std::iter::once(fake_bin.clone()).chain(std::env::split_paths(&orig_path)),
+    )
+    .unwrap();
+    std::env::set_var("PATH", joined);
 
     let cat = discover_catalog().await.unwrap();
     save_cached_catalog(&vdir, &cat).unwrap();
@@ -1308,7 +1312,11 @@ async fn tui_accounts_grouped_aliases_multi_org_pick_rotate_confirm_org_remove_a
     write_fake_instabox(&fake_bin, &log_path);
 
     let orig_path = std::env::var("PATH").unwrap_or_default();
-    std::env::set_var("PATH", format!("{}:{orig_path}", fake_bin.display()));
+    let joined = std::env::join_paths(
+        std::iter::once(fake_bin.clone()).chain(std::env::split_paths(&orig_path)),
+    )
+    .unwrap();
+    std::env::set_var("PATH", joined);
 
     // Pre-seed vault with custom unknown top/account fields to prove preservation on Phase 1b saves
     let seed_vault = json!({
@@ -2009,7 +2017,11 @@ async fn phase3_account_onboard_sync_health_and_secret_redaction() {
     write_phase3_fakes(&bin_dir, &cli_log, &node_log, &worker_dir);
 
     let orig_path = std::env::var("PATH").unwrap_or_default();
-    std::env::set_var("PATH", format!("{}:{orig_path}", bin_dir.display()));
+    let joined = std::env::join_paths(
+        std::iter::once(bin_dir.clone()).chain(std::env::split_paths(&orig_path)),
+    )
+    .unwrap();
+    std::env::set_var("PATH", joined);
     std::env::set_var("CLOUDFLARE_API_TOKEN", "cf_fake_token_secret_8888");
     std::env::set_var("CLOUDFLARE_ACCOUNT_ID", "cf_acct_fake_1234");
     std::env::set_var("ENCRYPTION_KEY", "fake_enc_key_base64_32bytes_padding_ok==");
@@ -2227,7 +2239,11 @@ async fn phase3_missing_env_stops_and_non_increasing_health_stops_without_webhoo
     fs::write(&node_log, "").unwrap();
 
     let orig_path = std::env::var("PATH").unwrap_or_default();
-    std::env::set_var("PATH", format!("{}:{orig_path}", bin_dir.display()));
+    let joined = std::env::join_paths(
+        std::iter::once(bin_dir.clone()).chain(std::env::split_paths(&orig_path)),
+    )
+    .unwrap();
+    std::env::set_var("PATH", joined);
     std::env::set_var("CLOUDFLARE_API_TOKEN", "cf_tok_test_000");
     std::env::remove_var("CLOUDFLARE_ACCOUNT_ID");
     std::env::remove_var("ENCRYPTION_KEY");

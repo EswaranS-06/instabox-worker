@@ -148,7 +148,7 @@ function Main {
 
             Push-Location (Join-Path $srcDir 'ibx')
             try {
-                & cargo build --release --locked
+                & cargo build --release
                 if ($LASTEXITCODE -ne 0) { throw '[ibx-setup] cargo build failed.' }
             } finally {
                 Pop-Location
