@@ -24,6 +24,17 @@ Fast terminal UI front-end for the official `instabox` CLI, multi-account API ke
 
 Quick setup on Linux (checks `curl`/`cc`, installs Rust and `instabox` CLI if missing, prepares `~/.config/ibx`, installs `ibx`, and runs `ibx doctor`):
 
+**Clone only the `ibx/` folder and run setup:**
+
+```bash
+git clone --filter=blob:none --sparse https://github.com/EswaranS-06/instabox-worker.git
+cd instabox-worker
+git sparse-checkout set ibx
+cd ibx && ./setup.sh
+```
+
+Or if you already cloned the repo:
+
 ```bash
 ./setup.sh
 ```
