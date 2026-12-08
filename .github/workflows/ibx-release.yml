@@ -1,0 +1,108 @@
+name: ibx Release
+
+on:
+  push:
+    tags:
+      - "ibx-v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            bin_name: ibx
+            asset_name: ibx-linux-x86_64
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            bin_name: ibx
+            asset_name: ibx-linux-arm64
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bin_name: ibx.exe
+            asset_name: ibx-windows-x86_64.exe
+
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: ibx
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ibx
+
+      - name: Install musl tools (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+
+      - name: Set release version from tag
+        shell: bash
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          VER="${TAG#ibx-v}"
+          echo "IBX_BUILD_VERSION=${VER}" >> "$GITHUB_ENV"
+
+      - name: Run tests
+        run: cargo test --locked
+
+      - name: Build release binary
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Verify binary version matches tag
+        shell: bash
+        run: |
+          BIN="target/${{ matrix.target }}/release/${{ matrix.bin_name }}"
+          OUT="$("$BIN" --version)"
+          echo "Binary version: $OUT"
+          EXPECTED="ibx ${IBX_BUILD_VERSION}"
+          if [ "$OUT" != "$EXPECTED" ]; then
+            echo "Expected '$EXPECTED', got '$OUT'" >&2
+            exit 1
+          fi
+          mkdir -p ../dist
+          cp "$BIN" "../dist/${{ matrix.asset_name }}"
+
+      - name: Upload release asset
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset_name }}
+          path: dist/${{ matrix.asset_name }}
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download built binaries
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        working-directory: dist
+        run: |
+          sha256sum ibx-linux-x86_64 ibx-linux-arm64 ibx-windows-x86_64.exe > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/ibx-linux-x86_64
+            dist/ibx-linux-arm64
+            dist/ibx-windows-x86_64.exe
+            dist/SHA256SUMS

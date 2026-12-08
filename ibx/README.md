@@ -22,24 +22,37 @@ Fast terminal UI front-end for the official `instabox` CLI, multi-account API ke
 
 ## Build and Install
 
-Quick setup on Linux (checks `curl`/`cc`, installs Rust and `instabox` CLI if missing, prepares `~/.config/ibx`, installs `ibx`, and runs `ibx doctor`):
+### One-line install & update (recommended)
 
-**Clone only the `ibx/` folder and run setup:**
+**Linux** (installs prebuilt `ibx-v*` binary to `~/.local/bin/ibx`, verifies SHA256, checks `ssh`/`node`/`instabox`, or builds from source if needed):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/EswaranS-06/instabox-worker/main/ibx/setup.sh | bash
+```
+
+**Windows 10/11** (PowerShell 5.1 or 7; installs `ibx.exe` to `%LOCALAPPDATA%\Programs\ibx`, verifies SHA256, sets `%APPDATA%\ibx` ACLs):
+
+```powershell
+irm https://raw.githubusercontent.com/EswaranS-06/instabox-worker/main/ibx/setup.ps1 | iex
+```
+
+Re-running the same command updates `ibx` safely (skips if already up to date, never touches `vault.json` or `master.key`).
+
+Optional environment variables for testing or source builds:
+- `IBX_FROM_SOURCE=1` — sparse, shallow clone of `ibx/` and build with `cargo build --release`
+- `IBX_VERSION=x.y.z` — install a specific `ibx-v<version>` release
+- `IBX_REF=<branch>` — branch/tag to clone when building from source
+
+Note: setup runs per-user without `sudo` or Administrator privileges unless a missing system prerequisite (such as `build-essential` on Linux or `winget` Node.js on Windows) prompts for elevation.
+
+### Manual build (Linux)
 
 ```bash
 git clone --filter=blob:none --sparse https://github.com/EswaranS-06/instabox-worker.git
 cd instabox-worker
 git sparse-checkout set ibx
-cd ibx && ./setup.sh
+cd ibx && cargo install --path . --locked
 ```
-
-Or if you already cloned the repo:
-
-```bash
-./setup.sh
-```
-
-Or build manually from `ibx/`:
 
 ```bash
 cargo build --release

@@ -1504,22 +1504,34 @@ async fn tui_accounts_grouped_aliases_multi_org_pick_rotate_confirm_org_remove_a
     app.submit_palette();
     assert!(matches!(app.modal, ModalState::AccountOrg { .. }));
     app.handle_key(key_ev(KeyCode::Char('r')));
-    let ev_org = tokio::time::timeout(Duration::from_secs(3), app.rx.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    app.handle_app_event(ev_org);
+    loop {
+        let ev_org = tokio::time::timeout(Duration::from_secs(3), app.rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let is_org = matches!(ev_org, AppEvent::OrgRefreshResult { .. });
+        app.handle_app_event(ev_org);
+        if is_org {
+            break;
+        }
+    }
     app.handle_key(key_ev(KeyCode::Esc));
 
     // 7) account test verifies key via CLI whoami
     app.input = "account test".to_string();
     app.recompute_palette();
     app.submit_palette();
-    let ev_test = tokio::time::timeout(Duration::from_secs(3), app.rx.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    app.handle_app_event(ev_test);
+    loop {
+        let ev_test = tokio::time::timeout(Duration::from_secs(3), app.rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let is_test = matches!(ev_test, AppEvent::TestKeyResult { .. });
+        app.handle_app_event(ev_test);
+        if is_test {
+            break;
+        }
+    }
     assert!(app.output.iter().any(|l| l.contains("whoami OK")));
 
     // 8) account remove: wrong name refused, exact name removes
@@ -2532,12 +2544,97 @@ async fn platform_find_executable_with_spaces_and_cmd() {
         p
     };
 
-    let orig_path = std::env::var_os("PATH");
-    std::env::set_var("PATH", &spaced_dir);
-    let found = ibx::platform::find_executable("mytool");
-    match orig_path {
-        Some(p) => std::env::set_var("PATH", p),
-        None => std::env::remove_var("PATH"),
-    }
+    let found = ibx::platform::find_executable_in_path("mytool", Some(spaced_dir.as_os_str()));
     assert_eq!(found, expected);
+}
+
+#[tokio::test]
+async fn bulk_import_multi_org_uses_v1_me_pinned_or_fails() {
+    let tmp = TempDir::new().unwrap();
+    let vdir = tmp.path().join("vault");
+    let mut vault = Vault::new(vdir);
+    vault.load().unwrap();
+
+    let server = MockServer::start().await;
+
+    // 1) Multi-org key WITH pinned orgId in /v1/me -> uses pinned orgId
+    Mock::given(method("GET"))
+        .and(path("/v1/orgs"))
+        .and(header("X-API-Key", "ibk_multi_pinned_1111"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "orgs": [
+                {"id": "org_personal1", "name": "Personal", "tier": "free", "kind": "personal", "personal": true},
+                {"id": "org_pinned2", "name": "PinnedWS", "tier": "pro", "kind": "workspace", "personal": false}
+            ]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/me"))
+        .and(header("X-API-Key", "ibk_multi_pinned_1111"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "userId": 7,
+            "orgId": "org_pinned2"
+        })))
+        .mount(&server)
+        .await;
+
+    // 2) Multi-org key WITHOUT pinned orgId in /v1/me -> marked failed, never picks silently
+    Mock::given(method("GET"))
+        .and(path("/v1/orgs"))
+        .and(header("X-API-Key", "ibk_multi_unpinned_2222"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "orgs": [
+                {"id": "org_a", "name": "Personal", "tier": "free", "kind": "personal", "personal": true},
+                {"id": "org_b", "name": "WS", "tier": "pro", "kind": "workspace", "personal": false}
+            ]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/me"))
+        .and(header("X-API-Key", "ibk_multi_unpinned_2222"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "userId": 8
+        })))
+        .mount(&server)
+        .await;
+
+    let acc_file = tmp.path().join("accounts_multi.json");
+    fs::write(
+        &acc_file,
+        serde_json::to_string_pretty(&json!({
+            "PinnedBox": "ibk_multi_pinned_1111",
+            "AmbiguousBox": "ibk_multi_unpinned_2222"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let client = build_http_client().unwrap();
+    let report = run_bulk_import(
+        &mut vault,
+        &acc_file,
+        &server.uri(),
+        &client,
+        1,
+        false,
+        false,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(report.counts(), (1, 0, 0, 1));
+    let pinned_row = report.rows.iter().find(|r| r.name == "PinnedBox").unwrap();
+    assert_eq!(pinned_row.status, ImportRowStatus::Added);
+    assert_eq!(pinned_row.org_id.as_deref(), Some("org_pinned2"));
+
+    let bad_row = report
+        .rows
+        .iter()
+        .find(|r| r.name == "AmbiguousBox")
+        .unwrap();
+    assert_eq!(bad_row.status, ImportRowStatus::Failed);
+    assert!(bad_row.reason.contains("2 orgs"));
+    assert!(bad_row.reason.contains("no pinned orgId"));
 }

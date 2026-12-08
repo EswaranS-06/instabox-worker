@@ -87,12 +87,17 @@ fn set_windows_private_acl(path: &Path, is_dir: bool) -> Result<()> {
 
 /// Resolve an executable on `PATH` (handling `.cmd`/`.bat`/`.exe` on Windows and spaces in paths).
 pub fn find_executable(name: &str) -> PathBuf {
+    find_executable_in_path(name, std::env::var_os("PATH").as_deref())
+}
+
+/// Resolve an executable inside an explicit `PATH`-style value.
+pub fn find_executable_in_path(name: &str, path_var: Option<&std::ffi::OsStr>) -> PathBuf {
     let p = Path::new(name);
     if p.components().count() > 1 {
         return p.to_path_buf();
     }
 
-    let Some(path_var) = std::env::var_os("PATH") else {
+    let Some(path_var) = path_var else {
         return PathBuf::from(name);
     };
 

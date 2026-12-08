@@ -59,3 +59,62 @@ jobs:
           name: ${{ matrix.artifact_name }}
           path: ${{ matrix.bin_path }}
           if-no-files-found: error
+
+  setup-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Lint setup.sh with shellcheck
+        run: shellcheck ibx/setup.sh
+
+      - name: Test piped setup.sh (source build + update check)
+        env:
+          IBX_FROM_SOURCE: "1"
+          IBX_REPO_URL: "file://${{ github.workspace }}"
+          IBX_REF: "${{ github.ref_name }}"
+        run: |
+          git branch -f "${{ github.ref_name }}" HEAD
+          cat ibx/setup.sh | bash
+          "$HOME/.local/bin/ibx" --version
+          "$HOME/.local/bin/ibx" doctor || true
+
+  setup-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Lint setup.ps1 with PSScriptAnalyzer
+        shell: pwsh
+        run: |
+          Install-Module -Name PSScriptAnalyzer -Force -Scope CurrentUser
+          $issues = Invoke-ScriptAnalyzer -Path ibx/setup.ps1 -Severity Error,Warning
+          if ($issues) {
+            $issues | Format-Table -AutoSize
+            throw "PSScriptAnalyzer reported issues in ibx/setup.ps1"
+          }
+
+      - name: Test piped setup.ps1 on PowerShell 5.1
+        shell: powershell
+        env:
+          IBX_FROM_SOURCE: "1"
+          IBX_REPO_URL: "${{ github.workspace }}"
+          IBX_REF: "${{ github.ref_name }}"
+        run: |
+          git branch -f "$env:IBX_REF" HEAD
+          Get-Content -Raw ibx/setup.ps1 | Invoke-Expression
+          & "$env:LOCALAPPDATA\Programs\ibx\ibx.exe" --version
+
+      - name: Test piped setup.ps1 on PowerShell 7
+        shell: pwsh
+        env:
+          IBX_FROM_SOURCE: "1"
+          IBX_REPO_URL: "${{ github.workspace }}"
+          IBX_REF: "${{ github.ref_name }}"
+        run: |
+          Get-Content -Raw ibx/setup.ps1 | Invoke-Expression
+          & "$env:LOCALAPPDATA\Programs\ibx\ibx.exe" --version

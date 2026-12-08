@@ -179,6 +179,80 @@ pub async fn fetch_orgs_http(
     Err(anyhow!("/v1/orgs failed"))
 }
 
+/// Fetch `/v1/me` using `X-API-Key` to read a pinned `orgId` (retrying once on 429 or 5xx).
+pub async fn fetch_me_pinned_org_http(
+    base_url: &str,
+    api_key: &str,
+    client: &Client,
+    max_retry_wait_secs: u64,
+) -> Result<Option<String>> {
+    let url = format!("{}/v1/me", base_url.trim_end_matches('/'));
+    for attempt in 0..2 {
+        let resp = match client.get(&url).header("X-API-Key", api_key).send().await {
+            Ok(r) => r,
+            Err(e) => {
+                if attempt == 0 {
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    continue;
+                }
+                return Err(anyhow!(redact_with_extra(
+                    &format!("Network error calling /v1/me: {e}"),
+                    &[api_key]
+                )));
+            }
+        };
+
+        let status = resp.status();
+        let retry_after = resp
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .map(ToString::to_string);
+
+        if status.is_success() {
+            let body_text = resp.text().await.map_err(|e| {
+                anyhow!(redact_with_extra(
+                    &format!("Failed reading /v1/me body: {e}"),
+                    &[api_key]
+                ))
+            })?;
+            let val: Value = serde_json::from_str(&body_text).map_err(|e| {
+                anyhow!(redact_with_extra(
+                    &format!("Invalid /v1/me JSON: {e}"),
+                    &[api_key]
+                ))
+            })?;
+            let pinned = val
+                .get("orgId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    val.get("org")
+                        .and_then(|o| o.get("id"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
+                .map(ToString::to_string);
+            return Ok(pinned);
+        }
+
+        if (status.as_u16() == 429 || status.is_server_error()) && attempt == 0 {
+            let wait = if status.as_u16() == 429 {
+                parse_retry_after(retry_after.as_deref(), max_retry_wait_secs)
+            } else {
+                Duration::from_millis(150)
+            };
+            tokio::time::sleep(wait).await;
+            continue;
+        }
+
+        return Err(anyhow!("/v1/me returned HTTP {}", status.as_u16()));
+    }
+    Err(anyhow!("/v1/me failed"))
+}
+
 /// Extract org metadata from `instabox whoami --json` output.
 pub fn org_from_whoami(whoami: &Value) -> Option<OrgInfo> {
     if let Some(org) = whoami.get("org").and_then(Value::as_object) {

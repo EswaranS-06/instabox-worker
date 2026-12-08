@@ -7,7 +7,7 @@ use reqwest::Client;
 use serde_json::Value;
 use zeroize::Zeroizing;
 
-use crate::orgs::fetch_orgs_http;
+use crate::orgs::{fetch_me_pinned_org_http, fetch_orgs_http};
 use crate::redact::redact_with_extra;
 use crate::vault::Vault;
 
@@ -222,10 +222,31 @@ pub async fn run_bulk_import(
                     Ok(orgs) => {
                         if orgs.len() == 1 {
                             Ok(orgs[0].id.clone())
-                        } else if orgs.is_empty() {
-                            Err("no org returned for key".to_string())
                         } else {
-                            Err(format!("key has {} orgs (use 'account add')", orgs.len()))
+                            let count = orgs.len();
+                            match fetch_me_pinned_org_http(
+                                &api_base,
+                                &key,
+                                &client,
+                                max_retry_wait_secs,
+                            )
+                            .await
+                            {
+                                Ok(Some(pinned)) => Ok(pinned),
+                                Ok(None) if count == 0 => {
+                                    Err("no org returned for key".to_string())
+                                }
+                                Ok(None) => Err(format!(
+                                    "key has {count} orgs and /v1/me has no pinned orgId (use 'account add')"
+                                )),
+                                Err(me_err) if count == 0 => {
+                                    Err(redact_with_extra(&me_err.to_string(), &[key.as_str()]))
+                                }
+                                Err(me_err) => Err(format!(
+                                    "key has {count} orgs and /v1/me lookup failed: {}",
+                                    redact_with_extra(&me_err.to_string(), &[key.as_str()])
+                                )),
+                            }
                         }
                     }
                     Err(e) => Err(redact_with_extra(&e.to_string(), &[key.as_str()])),

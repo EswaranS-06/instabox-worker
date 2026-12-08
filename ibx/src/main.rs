@@ -23,7 +23,7 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 use zeroize::Zeroizing;
 
-const VERSION: &str = env!("CARGO_PKG_VERSION");
+const VERSION: &str = env!("IBX_EFFECTIVE_VERSION");
 
 fn run_doctor() -> i32 {
     let mut ok = true;
