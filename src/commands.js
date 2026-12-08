@@ -28,6 +28,17 @@ import {
   ADD_CONFIRM_CALLBACK_ID,
   ADD_MODAL_CALLBACK_ID,
   ADD_PICK_ORG_CALLBACK_ID,
+  ALL_ACCOUNTS_VALUE,
+  CMD_ACCOUNTS_ACTION_ID,
+  CMD_ACCOUNTS_BLOCK_ID,
+  CMD_ACTION_BLOCK_ID,
+  CMD_ACTION_SELECT_ID,
+  CMD_MODAL_CALLBACK_ID,
+  CMD_SNAP_ACTION_ID,
+  CMD_SNAP_BLOCK_ID,
+  CMD_STOP_CONFIRM_CALLBACK_ID,
+  CMD_TTL_ACTION_ID,
+  CMD_TTL_BLOCK_ID,
   CREATE_SNAP_CALLBACK_ID,
   CREATE_STEP1_CALLBACK_ID,
   DELETE_MODAL_CALLBACK_ID,
@@ -36,10 +47,14 @@ import {
   SNAP_SAVE_CALLBACK_ID,
   SNAP_STEP1_CALLBACK_ID,
   buildAddModal,
+  buildCommandModal,
+  buildCommandResultModal,
+  buildCommandWorkingView,
   buildCreateStep1Modal,
   buildDeleteModal,
   buildNoteModal,
   buildSnapStep1Modal,
+  buildStopConfirmModal,
   handleAddConfirmReplaceSubmission,
   handleAddModalSubmission,
   handleAddPickOrgSubmission,
@@ -52,18 +67,20 @@ import {
   handleSnapSaveSubmission,
   handleSnapStep1Submission,
   openNoteModalFromButton,
+  parseViewMeta,
 } from "./modals.js";
 import {
   TTL_ACTION_ID,
   TTL_BLOCK_ID,
-  buildCommandPanelView,
   deliverSsh,
   errorView,
   isSlackResponseUrl,
   noteBlock,
   openSlackModal,
   pickedOrgs,
+  postContainersToSlack,
   renderContainer,
+  renderContainers,
   replyCard,
   replyCards,
   replyToSlack,
@@ -71,6 +88,7 @@ import {
   resultViews,
   sshItem,
   statusBlocks,
+  updateSlackModal,
 } from "./slack-ui.js";
 
 /** @typedef {import("./config.js").Env} Env */
@@ -117,15 +135,25 @@ export async function runCardAction(env, payload, base) {
 
   try {
     if (action === "ssh") {
-      const res = await issueSshToken(env, key, machineId, userId, SSH_ONE_HOUR);
-      if (!res.ok) return replyToSlack(responseUrl, "ephemeral", explainFailure(verb, account, res.status, res.data, res.retryAfter), base);
-      const command = String(res.data?.command ?? "");
-      if (!command) return replyToSlack(responseUrl, "ephemeral", `${verb} on ${account} failed: no command in the reply.`, base);
-      safeLog(`ssh token issued: ${machineId} by ${userId}`);
-      return deliverSsh(base, {
-        responseUrl, ttl: SSH_ONE_HOUR, labels: [account],
-        body: [sshItem(account, machineName, command, res.data?.expiresAt, "running")],
+      const liveRows = await listMachinesForModal(env);
+      /** @type {Record<string, any>} */
+      const liveByOrg = {};
+      for (const r of liveRows) {
+        const o = String(r?.org_id ?? "");
+        if (o && !(o in liveByOrg)) liveByOrg[o] = r;
+      }
+      const view = buildCommandModal({
+        command: "/ssh",
+        channelId,
+        accounts: menuAccounts(accounts),
+        liveByOrg,
+        preselectedOrgIds: [orgId],
       });
+      const opened = await openSlackModal(env, payload.trigger_id, view);
+      if (!opened.ok) {
+        return replyToSlack(responseUrl, "ephemeral", `Could not open SSH modal (${opened.error}).`, base);
+      }
+      return;
     }
 
     const idempotencyKey = `slack-${payload.trigger_id ?? crypto.randomUUID()}-${action}`;
@@ -507,11 +535,11 @@ export async function handleMachinesCommand(env, accountsData, base = "") {
   /** @param {View | View[]} viewOrViews */
   const cards = (viewOrViews) => {
     const views = Array.isArray(viewOrViews) ? viewOrViews : [viewOrViews];
-    const first = renderContainer(views[0], `${base}/icon/${views[0].icon}.png`);
+    const msg = renderContainers(views, base);
     return {
       response_type: "ephemeral",
-      text: first.text,
-      blocks: views.flatMap((v) => renderContainer(v, `${base}/icon/${v.icon}.png`).blocks).slice(0, 50),
+      text: msg.text,
+      blocks: msg.blocks,
       views,
     };
   };
@@ -594,16 +622,37 @@ export async function handleMachinesCommand(env, accountsData, base = "") {
 
   /** @type {any[]} */
   const sectionBlocks = itemTexts.map((t) => noteBlock(t));
-  return cards(
-    resultViews(
+  const cell = (text) => ({ type: "raw_text", text: cut(String(text || "-"), 200) });
+  const headerRow = ["Account", "Machine", "State", "Purpose", "Last started"].map(cell);
+  /** @type {any[][]} */
+  const tableRows = [headerRow];
+  for (const entry of entries) {
+    if (entry.machines.length === 0) {
+      tableRows.push([cell(entry.label), cell("no machine"), cell("-"), cell("-"), cell("-")]);
+      continue;
+    }
+    for (const row of entry.machines) {
+      const mName = String(row.name ?? row.machine_id ?? "unknown");
+      const mState = String(row.state ?? "unknown");
+      const purpose = String(row.purpose ?? "").trim() || "No purpose set";
+      const startedText = row.last_started ? whenText(row.last_started) : "never";
+      tableRows.push([cell(entry.label), cell(mName), cell(mState), cell(purpose), cell(startedText)]);
+    }
+  }
+  const tableBlock = { type: "table", rows: tableRows.slice(0, 100) };
+  const tableView = {
+    ...resultView(
       "Tracked machines",
       `${entries.length} accounts · ${rows.length} live`,
       "info",
-      sectionBlocks,
+      [tableBlock],
       `Showing ${entries.length} accounts · ${rows.length} live machines`,
       "Tracked machines"
-    )
-  );
+    ),
+    body: [tableBlock],
+    classicBody: sectionBlocks.slice(0, 9),
+  };
+  return cards(tableView);
 }
 
 
@@ -727,12 +776,26 @@ export async function handleSlashCommand(form, env, ctx, base = "") {
     const res = await handleMachinesCommand(env, accountsData, base);
     return await sendSlashCard("ephemeral", res.views);
   }
-  if (menuAccounts(accountsData).length === 0) {
-    return await sendSlashCard("ephemeral", errorView("No account has an API key stored yet. Add one with scripts/add-account.mjs."));
+  if (command === "/menu" || command === "/ssh" || command === "/mstatus" || command === "/start" || command === "/stop" || command === "/resume" || command === "/wake") {
+    const accounts = menuAccounts(accountsData);
+    if (accounts.length === 0) {
+      return await sendSlashCard("ephemeral", errorView("No account has an API key stored yet. Add one with /add or scripts/add-account.mjs."));
+    }
+    const liveRows = await listMachinesForModal(env);
+    /** @type {Record<string, any>} */
+    const liveByOrg = {};
+    for (const r of liveRows) {
+      const o = String(r?.org_id ?? "");
+      if (o && !(o in liveByOrg)) liveByOrg[o] = r;
+    }
+    const view = buildCommandModal({ command, channelId, accounts, liveByOrg });
+    const opened = await openSlackModal(env, form.get("trigger_id"), view);
+    if (!opened.ok) {
+      return await sendSlashCard("ephemeral", errorView(`Could not open ${command} modal (${opened.error}).`));
+    }
+    return new Response("");
   }
-  const panelView = buildCommandPanelView(accountsData, command);
-  if (!panelView) return await sendSlashCard("ephemeral", errorView("Unknown command."));
-  return await sendSlashCard("ephemeral", panelView);
+  return await sendSlashCard("ephemeral", errorView("Unknown command."));
 }
 
 /**
@@ -771,16 +834,188 @@ export async function handleSlackInteraction(req, env, ctx) {
     if (cb === ADD_MODAL_CALLBACK_ID) return await handleAddModalSubmission(env, payload, base, ctx);
     if (cb === ADD_PICK_ORG_CALLBACK_ID) return await handleAddPickOrgSubmission(env, payload, base, ctx);
     if (cb === ADD_CONFIRM_CALLBACK_ID) return await handleAddConfirmReplaceSubmission(env, payload, base, ctx);
+    if (cb === CMD_MODAL_CALLBACK_ID) return await handleCommandModalSubmission(env, payload, base, ctx);
+    if (cb === CMD_STOP_CONFIRM_CALLBACK_ID) return await handleStopConfirmSubmission(env, payload, base, ctx);
   }
 
   const actionId = String(payload?.actions?.[0]?.action_id ?? "");
   if (payload?.type === "block_actions") {
     if (payload?.view?.callback_id === NOTE_MODAL_CALLBACK_ID && actionId === "machine_id") {
       await handleNoteModalMachineSelect(env, payload);
+    } else if (payload?.view?.callback_id === CMD_MODAL_CALLBACK_ID && actionId === CMD_ACTION_SELECT_ID) {
+      const userId = String(payload.user?.id ?? "");
+      const meta = parseViewMeta(payload);
+      const channelId = String(meta.channelId ?? "");
+      if (!authorize(env, userId, channelId)) {
+        const accountsData = await loadAccounts(env);
+        const liveRows = await listMachinesForModal(env);
+        /** @type {Record<string, any>} */
+        const liveByOrg = {};
+        for (const r of liveRows) {
+          const o = String(r?.org_id ?? "");
+          if (o && !(o in liveByOrg)) liveByOrg[o] = r;
+        }
+        const selectedAction = String(payload.actions?.[0]?.selected_option?.value ?? "status");
+        const view = buildCommandModal({
+          command: String(meta.command ?? "/menu"),
+          channelId,
+          accounts: menuAccounts(accountsData),
+          liveByOrg,
+          selectedAction,
+        });
+        await updateSlackModal(env, payload.view.id, view);
+      }
     } else if (actionId === "ib_note") await openNoteModalFromButton(env, payload, base);
-    else if (actionId.startsWith("ib_m_")) ctx.waitUntil(runMenuAction(env, payload, actionId.slice(5), base));
     else if (actionId.startsWith("ib_") && actionId !== PICK_ACTION_ID) ctx.waitUntil(runCardAction(env, payload, base));
   }
   return new Response(""); // Slack needs a 200 within 3 seconds
+}
+
+/** @param {Env} env @param {any} payload @param {string} base @param {Ctx} ctx */
+export async function handleCommandModalSubmission(env, payload, base, ctx) {
+  const userId = String(payload?.user?.id ?? "");
+  const meta = parseViewMeta(payload);
+  const channelId = String(meta.channelId ?? "");
+  const command = String(meta.command ?? "/menu");
+
+  const denied = authorize(env, userId, channelId);
+  if (denied) {
+    return jsonResponse({ response_action: "errors", errors: { [CMD_ACCOUNTS_BLOCK_ID]: denied } });
+  }
+
+  const values = payload?.view?.state?.values ?? {};
+  const selectedOptions = values?.[CMD_ACCOUNTS_BLOCK_ID]?.[CMD_ACCOUNTS_ACTION_ID]?.selected_options ?? [];
+  if (!Array.isArray(selectedOptions) || selectedOptions.length === 0) {
+    return jsonResponse({ response_action: "errors", errors: { [CMD_ACCOUNTS_BLOCK_ID]: "Select at least one account." } });
+  }
+
+  const accountsData = await loadAccounts(env);
+  const allAccounts = menuAccounts(accountsData);
+  const rawValues = selectedOptions.map((o) => String(o?.value ?? "")).filter(Boolean);
+  const orgIds = rawValues.includes(ALL_ACCOUNTS_VALUE)
+    ? allAccounts.map((a) => a.orgId)
+    : rawValues.filter((id) => Boolean(accountsData.keys[id]));
+
+  if (orgIds.length === 0) {
+    return jsonResponse({ response_action: "errors", errors: { [CMD_ACCOUNTS_BLOCK_ID]: "No valid accounts selected." } });
+  }
+
+  const op = command === "/menu"
+    ? String(values?.[CMD_ACTION_BLOCK_ID]?.[CMD_ACTION_SELECT_ID]?.selected_option?.value ?? "status")
+    : (command === "/mstatus" ? "status" : command.slice(1));
+
+  if (op === "stop") {
+    const labels = orgIds.map((id) => accountLabel(accountsData.orgNames, id));
+    return jsonResponse({
+      response_action: "update",
+      view: buildStopConfirmModal({ channelId, command, orgIds, labels }),
+    });
+  }
+
+  const ttl = op === "ssh"
+    ? Number(values?.[CMD_TTL_BLOCK_ID]?.[CMD_TTL_ACTION_ID]?.selected_option?.value ?? SSH_ONE_HOUR)
+    : SSH_ONE_HOUR;
+  const snapName = op === "snap"
+    ? String(values?.[CMD_SNAP_BLOCK_ID]?.[CMD_SNAP_ACTION_ID]?.value ?? "").trim()
+    : "";
+
+  const work = executeCommandModalWork(env, {
+    userId,
+    viewId: String(payload?.view?.id ?? ""),
+    command,
+    op,
+    orgIds,
+    ttl,
+    snapName,
+    base,
+  });
+  if (ctx?.waitUntil) ctx.waitUntil(work);
+  else await work;
+
+  return jsonResponse({
+    response_action: "update",
+    view: buildCommandWorkingView(command === "/menu" ? "InstaBox Menu" : command.slice(1), `Running ${MENU_VERBS[op] ?? op} on ${orgIds.length} account(s)...`),
+  });
+}
+
+/** @param {Env} env @param {any} payload @param {string} base @param {Ctx} ctx */
+export async function handleStopConfirmSubmission(env, payload, base, ctx) {
+  const userId = String(payload?.user?.id ?? "");
+  const meta = parseViewMeta(payload);
+  const channelId = String(meta.channelId ?? "");
+  const orgIds = Array.isArray(meta.orgIds) ? meta.orgIds.map(String) : [];
+
+  const denied = authorize(env, userId, channelId);
+  if (denied) {
+    return jsonResponse({ response_action: "update", view: buildCommandResultModal("Access Denied", [noteBlock(esc(denied))]) });
+  }
+
+  const work = executeCommandModalWork(env, {
+    userId,
+    viewId: String(payload?.view?.id ?? ""),
+    command: "/stop",
+    op: "stop",
+    orgIds,
+    ttl: SSH_ONE_HOUR,
+    snapName: "",
+    base,
+  });
+  if (ctx?.waitUntil) ctx.waitUntil(work);
+  else await work;
+
+  return jsonResponse({
+    response_action: "update",
+    view: buildCommandWorkingView("Stop Machines", `Stopping ${orgIds.length} account(s)...`),
+  });
+}
+
+/** @param {Env} env @param {{ userId: string, viewId: string, command: string, op: string, orgIds: string[], ttl: number, snapName: string, base: string }} p */
+export async function executeCommandModalWork(env, { userId, viewId, op, orgIds, ttl, base }) {
+  const accountsData = await loadAccounts(env);
+  const jobOp = op === "ssh" ? (ttl === SSH_ONE_DAY ? "ssh24" : "ssh1") : op;
+  const triggerId = crypto.randomUUID();
+
+  const results = await Promise.all(
+    orgIds.map(async (orgId) => {
+      const label = accountLabel(accountsData.orgNames, orgId);
+      const key = accountsData.keys[orgId];
+      if (!key) {
+        return { ok: false, blocks: [noteBlock(`*${esc(label)}*: no API key stored.`)] };
+      }
+      return menuJob(env, { orgId, label }, key, jobOp, userId, triggerId);
+    })
+  );
+
+  const allBlocks = results.flatMap((r) => r.blocks);
+  const anyOk = results.some((r) => r.ok);
+
+  if (op === "ssh") {
+    // SSH commands: show ONLY inside the modal. Never post to channel or log them.
+    await updateSlackModal(env, viewId, buildCommandResultModal("SSH Command", allBlocks.length ? allBlocks : [noteBlock("No SSH commands generated.")]));
+    return;
+  }
+
+  if (!anyOk) {
+    // Errors stay in the modal.
+    await updateSlackModal(env, viewId, buildCommandResultModal("Error", allBlocks.length ? allBlocks : [noteBlock("Action failed.")]));
+    return;
+  }
+
+  const verb = MENU_VERBS[jobOp] ?? CARD_ACTIONS[op]?.label ?? op;
+  const labels = orgIds.map((id) => accountLabel(accountsData.orgNames, id));
+  const card = resultView(
+    `${verb} result`,
+    labels.slice(0, 3).join(", ") + (labels.length > 3 ? ` +${labels.length - 3}` : ""),
+    ICON_FOR_ACTION[op] ?? "info",
+    [noteBlock(`<@${userId}> ran *${esc(verb)}* on ${orgIds.length} account(s).`), ...allBlocks],
+    `requested by <@${userId}>`,
+    `<@${userId}> ran ${verb}`
+  );
+
+  if (env.SLACK_URL) {
+    await postContainersToSlack(env.SLACK_URL, card, base);
+  }
+
+  await updateSlackModal(env, viewId, buildCommandResultModal(`${verb} Done`, [noteBlock(`Posted result to channel for ${orgIds.length} account(s).`), ...allBlocks.slice(0, 10)]));
 }
 

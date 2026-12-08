@@ -42,7 +42,10 @@
  * @property {string} icon
  * @property {boolean} collapsed
  * @property {boolean} [isPanel]    input panel that stays open by default
+ * @property {boolean} [isError]    error/failure card that opens expanded
+ * @property {boolean} [defaultCollapsed] override default_collapsed state
  * @property {any[]} body         child blocks shown when expanded (incl. buttons)
+ * @property {any[]} [classicBody] fallback body for classic blocks (e.g. /machines table)
  * @property {any} footer         context block with the ids
  * @property {string} fallback    plain text for notifications
  */

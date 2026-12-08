@@ -2277,6 +2277,188 @@ export async function handleDeleteModalSubmission(env, payload) {
   }
 }
 
-/** /menu slash command: reply (within 3 s) with the panel, visible only to the caller.
- * 
- * @param {URLSearchParams} form @param {Env} env @param {Ctx} [ctx] @param {string} [base] @returns {Promise<Response>} */
+// ------------------------- COMMAND MODALS (/menu, /ssh, /mstatus, /start, /stop, /resume, /wake) -------------------------
+
+export const CMD_MODAL_CALLBACK_ID = "ib_cmd_modal";
+export const CMD_STOP_CONFIRM_CALLBACK_ID = "ib_cmd_stop_confirm";
+export const CMD_ACCOUNTS_BLOCK_ID = "ib_cmd_accounts";
+export const CMD_ACCOUNTS_ACTION_ID = "ib_cmd_accounts_pick";
+export const CMD_ACTION_BLOCK_ID = "ib_cmd_action_block";
+export const CMD_ACTION_SELECT_ID = "ib_cmd_action";
+export const CMD_TTL_BLOCK_ID = "ib_cmd_ttl";
+export const CMD_TTL_ACTION_ID = "ib_cmd_ttl_pick";
+export const CMD_SNAP_BLOCK_ID = "ib_cmd_snap";
+export const CMD_SNAP_ACTION_ID = "ib_cmd_snap_name";
+export const ALL_ACCOUNTS_VALUE = "__ALL__";
+
+const CMD_TITLES = /** @type {Record<string, string>} */ ({
+  "/menu": "InstaBox Menu",
+  "/ssh": "SSH Token",
+  "/mstatus": "Machine Status",
+  "/start": "Start Machines",
+  "/stop": "Stop Machines",
+  "/resume": "Resume Machines",
+  "/wake": "Wake Machines",
+});
+
+const MENU_ACTION_OPTIONS = [
+  { label: "Check status", value: "status" },
+  { label: "Start", value: "start" },
+  { label: "Stop", value: "stop" },
+  { label: "Resume", value: "resume" },
+  { label: "Wake", value: "wake" },
+  { label: "Get SSH command", value: "ssh" },
+  { label: "Save snapshot", value: "snap" },
+  { label: "List snapshots", value: "snaps" },
+];
+
+const TTL_OPTIONS = [
+  { text: { type: "plain_text", text: "1 hour" }, value: "3600" },
+  { text: { type: "plain_text", text: "24 hours" }, value: "86400" },
+];
+
+/** Builds the modal for /menu, /ssh, /mstatus, /start, /stop, /resume, /wake.
+ * @param {{ command: string, channelId: string, accounts: { orgId: string, label: string }[], liveByOrg?: Record<string, any>, selectedAction?: string | null, preselectedOrgIds?: string[] }} p */
+export function buildCommandModal({ command, channelId, accounts, liveByOrg = {}, selectedAction = null, preselectedOrgIds = [] }) {
+  const title = cut(CMD_TITLES[command] ?? "InstaBox", 24);
+  const action = command === "/menu" ? (selectedAction || "status") : command.slice(1);
+  const accountOptions = [
+    { text: { type: "plain_text", text: "All accounts" }, value: ALL_ACCOUNTS_VALUE },
+    ...accounts.slice(0, 99).map((a) => {
+      const r = liveByOrg[a.orgId];
+      const text = r ? `${a.label} · ${r.name || r.machine_id} (${r.state || "unknown"})` : a.label;
+      return { text: { type: "plain_text", text: cut(text, 75) }, value: a.orgId };
+    }),
+  ];
+  const initialAccounts = preselectedOrgIds.length > 0
+    ? accountOptions.filter((o) => preselectedOrgIds.includes(o.value))
+    : undefined;
+
+  /** @type {any} */
+  const accountsElement = {
+    type: "multi_static_select",
+    action_id: CMD_ACCOUNTS_ACTION_ID,
+    placeholder: { type: "plain_text", text: "Select accounts" },
+    options: accountOptions,
+  };
+  if (initialAccounts && initialAccounts.length > 0) {
+    accountsElement.initial_options = initialAccounts;
+  }
+
+  /** @type {any[]} */
+  const blocks = [
+    {
+      type: "input",
+      block_id: CMD_ACCOUNTS_BLOCK_ID,
+      label: { type: "plain_text", text: "Accounts" },
+      element: accountsElement,
+    },
+  ];
+
+  if (command === "/menu") {
+    const actionOptions = MENU_ACTION_OPTIONS.map((o) => ({
+      text: { type: "plain_text", text: o.label },
+      value: o.value,
+    }));
+    const initialAction = actionOptions.find((o) => o.value === action) ?? actionOptions[0];
+    blocks.push({
+      type: "input",
+      block_id: CMD_ACTION_BLOCK_ID,
+      dispatch_action: true,
+      label: { type: "plain_text", text: "Action" },
+      element: {
+        type: "static_select",
+        action_id: CMD_ACTION_SELECT_ID,
+        options: actionOptions,
+        initial_option: initialAction,
+      },
+    });
+  }
+
+  if (command === "/ssh" || (command === "/menu" && action === "ssh")) {
+    blocks.push({
+      type: "input",
+      block_id: CMD_TTL_BLOCK_ID,
+      label: { type: "plain_text", text: "Token lifetime" },
+      element: {
+        type: "static_select",
+        action_id: CMD_TTL_ACTION_ID,
+        options: TTL_OPTIONS,
+        initial_option: TTL_OPTIONS[0],
+      },
+    });
+  }
+
+  if (command === "/menu" && action === "snap") {
+    blocks.push({
+      type: "input",
+      block_id: CMD_SNAP_BLOCK_ID,
+      optional: true,
+      label: { type: "plain_text", text: "Snapshot name" },
+      element: {
+        type: "plain_text_input",
+        action_id: CMD_SNAP_ACTION_ID,
+        placeholder: { type: "plain_text", text: "Optional snapshot name" },
+      },
+    });
+  }
+
+  return {
+    type: "modal",
+    callback_id: CMD_MODAL_CALLBACK_ID,
+    private_metadata: JSON.stringify({ channelId, command }),
+    title: { type: "plain_text", text: title },
+    submit: { type: "plain_text", text: "Run" },
+    close: { type: "plain_text", text: "Cancel" },
+    blocks,
+  };
+}
+
+/** Second confirm view for /stop.
+ * @param {{ channelId: string, command: string, orgIds: string[], labels: string[] }} p */
+export function buildStopConfirmModal({ channelId, command, orgIds, labels }) {
+  return {
+    type: "modal",
+    callback_id: CMD_STOP_CONFIRM_CALLBACK_ID,
+    private_metadata: JSON.stringify({ channelId, command, orgIds }),
+    title: { type: "plain_text", text: "Confirm Stop" },
+    submit: { type: "plain_text", text: "Stop" },
+    close: { type: "plain_text", text: "Cancel" },
+    blocks: [
+      {
+        type: "section",
+        text: {
+          type: "mrkdwn",
+          text: `Stop ${orgIds.length} account(s)?\n${labels.map((l) => `• *${esc(l)}*`).join("\n")}`,
+        },
+      },
+    ],
+  };
+}
+
+/** Immediate "Working..." view returned within 3s on modal submit.
+ * @param {string} title @param {string} detail */
+export function buildCommandWorkingView(title, detail = "Working...") {
+  return {
+    type: "modal",
+    title: { type: "plain_text", text: cut(title, 24) },
+    close: { type: "plain_text", text: "Close" },
+    blocks: [
+      {
+        type: "section",
+        text: { type: "mrkdwn", text: `:hourglass_flowing_sand: *Working...*\n${esc(detail)}` },
+      },
+    ],
+  };
+}
+
+/** Result view shown inside the modal via views.update.
+ * @param {string} title @param {any[]} blocks */
+export function buildCommandResultModal(title, blocks) {
+  return {
+    type: "modal",
+    title: { type: "plain_text", text: cut(title, 24) },
+    close: { type: "plain_text", text: "Done" },
+    blocks: blocks.slice(0, 100),
+  };
+}

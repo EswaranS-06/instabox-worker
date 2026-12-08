@@ -186,6 +186,9 @@ export function buildFooter(ev, type, isSnapshot, obj, dbStatus = null) {
 /** Preferred: collapsible container card with a status icon.
  * @param {View} view @param {string} iconUrl */
 export function renderContainer(view, iconUrl) {
+  const collapsed = view.defaultCollapsed !== undefined
+    ? Boolean(view.defaultCollapsed)
+    : !view.isError && view.icon !== "error";
   return {
     text: view.fallback,
     blocks: [
@@ -195,8 +198,8 @@ export function renderContainer(view, iconUrl) {
         subtitle: { type: "plain_text", text: view.subtitle },
         icon: { type: "image", image_url: iconUrl, alt_text: view.title },
         is_collapsible: true,
-        default_collapsed: view.isPanel ? false : true,
-        child_blocks: [...view.body, view.footer],
+        default_collapsed: collapsed,
+        child_blocks: [...view.body, view.footer].slice(0, 10),
       },
     ],
   };
@@ -210,9 +213,31 @@ export function renderClassic(view) {
     blocks: [
       { type: "header", text: { type: "plain_text", text: view.title } },
       { type: "section", text: { type: "mrkdwn", text: `_${esc(view.subtitle)}_` } },
-      ...view.body,
+      ...(view.classicBody ?? view.body),
       view.footer,
     ],
+  };
+}
+
+/** Renders one or more views as container blocks in a single Slack message (max 50 blocks).
+ * @param {View | View[]} viewOrViews @param {string} base */
+export function renderContainers(viewOrViews, base) {
+  const views = Array.isArray(viewOrViews) ? viewOrViews : [viewOrViews];
+  return {
+    text: views[0]?.fallback ?? "InstaBox",
+    blocks: views
+      .slice(0, 50)
+      .map((v) => renderContainer(v, `${base}/icon/${v.icon}.png`).blocks[0]),
+  };
+}
+
+/** Renders one or more views as classic blocks in a single Slack message (max 50 blocks).
+ * @param {View | View[]} viewOrViews */
+export function renderClassics(viewOrViews) {
+  const views = Array.isArray(viewOrViews) ? viewOrViews : [viewOrViews];
+  return {
+    text: views[0]?.fallback ?? "InstaBox",
+    blocks: views.flatMap((v) => renderClassic(v).blocks).slice(0, 50),
   };
 }
 
@@ -333,7 +358,7 @@ export function separate(items) {
 export function sshItem(label, name, command, expiresAt, state) {
   /** @type {any[]} */
   const fields = [
-    field("Purpose", "Use this command to connect to the machine"),
+    field("How to use", "Use this command to connect to the machine"),
   ];
 
   if (expiresAt) fields.push(field("Valid until", whenText(expiresAt)));
@@ -400,7 +425,11 @@ export function resultViews(title, subtitle, icon, body, footerText, fallback) {
 /** Builds an error container View.
  * @param {string} message @param {string} [title] @param {string} [subtitle] @returns {View} */
 export function errorView(message, title = "Error", subtitle = "InstaBox") {
-  return resultView(title, subtitle, "error", [noteBlock(esc(message))], "only visible to you", message);
+  return {
+    ...resultView(title, subtitle, "error", [noteBlock(esc(message))], "only visible to you", message),
+    isError: true,
+    defaultCollapsed: false,
+  };
 }
 
 /** Slack only accepts replies to response_url on its own host.
@@ -442,13 +471,27 @@ export async function replyCard(url, visibility, view, base) {
   await postToResponseUrl(url, { ...head, ...renderClassic(view) });
 }
 
-/** Sends one or more container cards via response_url (with classic fallback).
+/** Sends one or more container cards via response_url in a single message (with classic fallback).
  * @param {unknown} url @param {"ephemeral"|"in_channel"} visibility @param {View | View[]} viewOrViews @param {string} base */
 export async function replyCards(url, visibility, viewOrViews, base) {
   const views = Array.isArray(viewOrViews) ? viewOrViews : [viewOrViews];
-  for (const v of views) {
-    await replyCard(url, visibility, v, base);
-  }
+  if (views.length === 0) return;
+  const head = { response_type: visibility, replace_original: false };
+  const sent = await postToResponseUrl(url, { ...head, ...renderContainers(views, base) });
+  if (sent.ok || sent.status !== 400) return;
+  safeLog("container rejected by response_url, using classic layout");
+  await postToResponseUrl(url, { ...head, ...renderClassics(views) });
+}
+
+/** Posts one or more container cards to a Slack webhook URL in a single message (with classic fallback).
+ * @param {string} url @param {View | View[]} viewOrViews @param {string} base */
+export async function postContainersToSlack(url, viewOrViews, base) {
+  const views = Array.isArray(viewOrViews) ? viewOrViews : [viewOrViews];
+  if (views.length === 0) return { ok: true, status: 200, text: "" };
+  const sent = await postToSlack(url, renderContainers(views, base));
+  if (sent.ok || sent.status !== 400) return sent;
+  safeLog("slack rejected container block, using classic layout:", sent.text);
+  return postToSlack(url, renderClassics(views));
 }
 
 /** @param {unknown} url @param {"ephemeral"|"in_channel"} visibility @param {string} text @param {string} [base] */

@@ -2,6 +2,7 @@
 import test from "node:test";
 // @ts-ignore node built-in
 import assert from "node:assert/strict";
+import { buildCommandModal } from "../src/modals.js";
 // @ts-ignore node built-in
 import { webcrypto } from "node:crypto";
 // @ts-ignore node built-in
@@ -69,12 +70,13 @@ const {
   safeError,
   accountPicker,
   pickedOrgs,
-  buildCommandPanelView,
+
   validateAccountLabelSyntax,
   validateApiKeyInput,
   validateWhsecInput,
   resolveOrgCandidates,
   buildAddModal,
+
   buildAddPickOrgModal,
   buildAddConfirmReplaceModal,
   buildAddWorkingView,
@@ -261,7 +263,8 @@ test("Slack block limits across EVENT_CATALOG, unknown event, and resultView/sep
     const view = buildView(ev, env, accounts);
     const containerMsg = renderContainer(view, "https://example.com/icon/started.png");
     const container = containerMsg.blocks[0];
-    assert.equal(container.default_collapsed, true);
+    const expectedCollapsed = !(type.includes("error") || type.includes("failed") || view.icon === "error");
+    assert.equal(container.default_collapsed, expectedCollapsed);
     assert.ok(container.child_blocks.length <= 10, `${type}: child_blocks <= 10`);
     assert.ok(container.title.text.length <= 150);
     assert.ok(container.subtitle.text.length <= 150);
@@ -532,9 +535,8 @@ test("Part 2: handleNoteCommand unknown label & upsert, handleMachinesCommand ou
   assert.equal(machinesRes.blocks[0].type, "container");
   assert.equal(machinesRes.blocks[0].default_collapsed, true);
   assert.ok(machinesRes.blocks[0].child_blocks.length <= 10);
-  assert.match(machinesRes.blocks[0].child_blocks[0].text.text, /_no purpose set - use \/note_/i);
-  assert.match(machinesRes.blocks[0].child_blocks[0].text.text, /No purpose/);
-  assert.match(machinesRes.blocks[0].child_blocks[0].text.text, /Not started in 30 days/);
+  assert.equal(machinesRes.blocks[0].child_blocks[0].type, "table");
+  assert.equal(machinesRes.blocks[0].child_blocks[0].rows.length, 21);
   assert.match(machinesRes.blocks[0].child_blocks[1].elements[0].text, /Showing 1 accounts · 20 live machines/);
   for (const b of machinesRes.blocks[0].child_blocks) {
     if (b.text) assert.ok(b.text.text.length <= 3000);
@@ -2881,13 +2883,18 @@ test("Step 2: Slack UI container cards, open panels, multi-card split, response_
     assert.ok(c.child_blocks.length <= 10);
   }
 
-  // 2) Command panel View stays open (default_collapsed: false) and keeps block_id/action_id
-  const sshPanel = buildCommandPanelView({ keys: { org_1: "ibk_1" }, orgNames: { org_1: "E27" }, whsecs: [], whsecByOrg: {} }, "/ssh");
-  assert.ok(sshPanel);
-  const sshCard = renderContainer(sshPanel, "https://relay.example/icon/info.png").blocks[0];
-  assert.equal(sshCard.default_collapsed, false);
-  assert.equal(sshCard.child_blocks.find((b) => b.block_id === "ib_menu")?.elements[0]?.action_id, "ib_pick");
-  assert.equal(sshCard.child_blocks.find((b) => b.block_id === "ib_panel_go")?.elements[0]?.action_id, "ib_m_sshgo");
+  // 2) Command modal has account multi-select with "All accounts" and Slack limits
+  const sshModal = buildCommandModal({
+    command: "/ssh",
+    channelId: "C1",
+    accounts: [{ orgId: "org_1", label: "E27" }],
+    liveByOrg: { org_1: { name: "e27", state: "suspended" } },
+  });
+  assert.equal(sshModal.type, "modal");
+  assert.ok(sshModal.title.text.length <= 24);
+  const accBlock = sshModal.blocks.find((b) => b.block_id === "ib_cmd_accounts");
+  assert.equal(accBlock.element.options[0].text.text, "All accounts");
+  assert.equal(accBlock.element.options[1].text.text, "E27 · e27 (suspended)");
 
   // 3) Unauthorized slash command returns ephemeral container card
   const deniedBody = new URLSearchParams({ command: "/menu", user_id: "U99", channel_id: "C1" }).toString();
@@ -2899,7 +2906,7 @@ test("Step 2: Slack UI container cards, open panels, multi-card split, response_
   const deniedJson = await deniedRes.json();
   assert.equal(deniedJson.response_type, "ephemeral");
   assert.equal(deniedJson.blocks[0].type, "container");
-  assert.equal(deniedJson.blocks[0].default_collapsed, true);
+  assert.equal(deniedJson.blocks[0].default_collapsed, false);
   assert.equal(deniedJson.blocks[0].icon.image_url, "https://relay.example/icon/error.png");
 
   // 4) /menu slash command returns open container card (default_collapsed: false)
