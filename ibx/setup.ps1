@@ -141,15 +141,18 @@ function Main {
             }
 
             $srcDir = Join-Path $tmpDir 'src'
-            & git clone --depth 1 --filter=blob:none --sparse --branch $reqRef $repoUrl $srcDir
-            if ($LASTEXITCODE -ne 0) { throw '[ibx-setup] git clone failed.' }
-            & git -C $srcDir sparse-checkout set ibx
-            if ($LASTEXITCODE -ne 0) { throw '[ibx-setup] git sparse-checkout failed.' }
+            if ((Invoke-Native { & git clone --depth 1 --filter=blob:none --sparse --branch $reqRef $repoUrl $srcDir }) -ne 0) {
+                throw '[ibx-setup] git clone failed.'
+            }
+            if ((Invoke-Native { & git -C $srcDir sparse-checkout set ibx }) -ne 0) {
+                throw '[ibx-setup] git sparse-checkout failed.'
+            }
 
             Push-Location (Join-Path $srcDir 'ibx')
             try {
-                & cargo build --release
-                if ($LASTEXITCODE -ne 0) { throw '[ibx-setup] cargo build failed.' }
+                if ((Invoke-Native { & cargo build --release }) -ne 0) {
+                    throw '[ibx-setup] cargo build failed.'
+                }
             } finally {
                 Pop-Location
             }
@@ -172,21 +175,33 @@ function Main {
             New-Item -ItemType Directory -Path $vaultDir -Force | Out-Null
             $user = $env:USERNAME
             if ($user) {
-                & icacls $vaultDir /inheritance:r /grant:r "${user}:(OI)(CI)F" | Out-Null
+                Invoke-Native { & icacls $vaultDir /inheritance:r /grant:r "${user}:(OI)(CI)F" | Out-Null } | Out-Null
             }
         }
 
         Install-RuntimeDependency
 
-        & $binPath --version
-        & $binPath doctor
-        if ($LASTEXITCODE -ne 0) {
+        if ((Invoke-Native { & $binPath --version }) -ne 0) {
+            throw '[ibx-setup] ibx --version failed.'
+        }
+        if ((Invoke-Native { & $binPath doctor }) -ne 0) {
             throw '[ibx-setup] ibx doctor reported an issue.'
         }
     } finally {
         if (Test-Path $tmpDir) {
             Remove-Item -Path $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
         }
+    }
+}
+
+function Invoke-Native([scriptblock]$Command) {
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        & $Command
+        return $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prev
     }
 }
 
@@ -235,8 +250,7 @@ function Install-RuntimeDependency {
     if (-not (Get-Command instabox -ErrorAction SilentlyContinue)) {
         if (Get-Command npm -ErrorAction SilentlyContinue) {
             Write-Host '[ibx-setup] Installing instabox CLI via npm...'
-            & npm install -g instabox
-            if ($LASTEXITCODE -ne 0) {
+            if ((Invoke-Native { & npm install -g instabox }) -ne 0) {
                 Write-Warning '[ibx-setup] Failed to install instabox CLI via npm.'
             }
         } else {
