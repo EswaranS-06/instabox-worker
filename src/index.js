@@ -458,13 +458,14 @@ async function mapWithConcurrency(items, limit, fn) {
 
 /**
  * Upserts a machine row on sandbox.* webhooks (first_seen on insert only, last_started on sandbox.started).
- * sandbox.deleted sets deleted_at = now; other sandbox.* events clear deleted_at and store state.
+ * Applies only if the row is not state='deleted' and the event is not older than last_event_at.
  * Never throws so it cannot block Slack delivery.
  * @param {Env} env
  * @param {{ machineId: string, orgId: string, name: string | null, state?: string | null, isStarted?: boolean, isDeleted?: boolean, now: string }} info
+ * @returns {Promise<{ ok: boolean, changes: number }>}
  */
 async function upsertMachineOnWebhook(env, { machineId, orgId, name, state = null, isStarted = false, isDeleted = false, now }) {
-  if (!env.DB) return;
+  if (!env.DB) return { ok: false, changes: 0 };
   const nextState = isDeleted
     ? "deleted"
     : (typeof state === "string" && state.trim()
@@ -472,20 +473,74 @@ async function upsertMachineOnWebhook(env, { machineId, orgId, name, state = nul
       : (isStarted ? "running" : null));
   const deletedAt = isDeleted ? now : null;
   try {
-    await env.DB.prepare(
-      `INSERT INTO machines (machine_id, org_id, name, first_seen, last_started, last_seen, updated_at, state, deleted_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    const res = await env.DB.prepare(
+      `INSERT INTO machines (machine_id, org_id, name, first_seen, last_started, last_seen, updated_at, state, deleted_at, last_event_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(machine_id) DO UPDATE SET
          org_id = excluded.org_id,
          name = COALESCE(excluded.name, machines.name),
-         state = CASE WHEN machines.state = 'deleted' THEN 'deleted' ELSE COALESCE(excluded.state, machines.state) END,
-         deleted_at = CASE WHEN machines.state = 'deleted' THEN machines.deleted_at ELSE excluded.deleted_at END,
+         state = COALESCE(excluded.state, machines.state),
+         deleted_at = excluded.deleted_at,
          last_started = COALESCE(excluded.last_started, machines.last_started),
          last_seen = excluded.last_seen,
-         updated_at = excluded.updated_at`
-    ).bind(machineId, orgId, name, now, isStarted ? now : null, now, now, nextState, deletedAt).run();
+         updated_at = excluded.updated_at,
+         last_event_at = excluded.last_event_at
+       WHERE COALESCE(machines.state, '') != 'deleted'
+         AND (machines.last_event_at IS NULL
+              OR julianday(excluded.last_event_at) >= julianday(machines.last_event_at))`
+    ).bind(machineId, orgId, name, now, isStarted ? now : null, now, now, nextState, deletedAt, now).run();
+    return { ok: true, changes: Number(res?.meta?.changes ?? 0) };
   } catch (err) {
     safeError("machine upsert failed:", String(err));
+    return { ok: false, changes: 0 };
+  }
+}
+
+/**
+ * Reads row, upserts on sandbox.* webhook, reads row back, and returns { machineRow, dbStatus }.
+ * Never throws so a DB failure cannot block the Slack card.
+ * @param {Env} env
+ * @param {{ machineId: string, orgId: string, name: string | null, state: string | null, isStarted: boolean, isDeleted: boolean, now: string }} info
+ * @returns {Promise<{ machineRow: any, dbStatus: "updated" | "matched" | "old event ignored" | "FAILED" }>}
+ */
+async function syncMachineOnWebhook(env, info) {
+  if (!env.DB) return { machineRow: null, dbStatus: "FAILED" };
+  try {
+    const readRow = async () => {
+      const { results } = await env.DB.prepare(
+        `SELECT machine_id, org_id, name, purpose, project, notes, state, deleted_at, last_event_at, first_seen, last_started, last_seen, updated_by, updated_at
+         FROM machines WHERE machine_id = ? LIMIT 1`
+      ).bind(info.machineId).all();
+      return results?.[0] ?? null;
+    };
+
+    const beforeRow = await readRow();
+    const res = await upsertMachineOnWebhook(env, info);
+    if (!res.ok) {
+      return { machineRow: beforeRow, dbStatus: "FAILED" };
+    }
+    const afterRow = (await readRow()) ?? beforeRow;
+
+    if (res.changes === 0) {
+      if (beforeRow?.state === "deleted" && info.isDeleted) {
+        return { machineRow: afterRow, dbStatus: "matched" };
+      }
+      return { machineRow: afterRow, dbStatus: "old event ignored" };
+    }
+
+    if (!beforeRow) {
+      return { machineRow: afterRow, dbStatus: "updated" };
+    }
+    const sameState = (beforeRow.state ?? null) === (afterRow?.state ?? null);
+    const sameName = (beforeRow.name ?? null) === (afterRow?.name ?? null);
+    const sameDeleted = (beforeRow.deleted_at ?? null) === (afterRow?.deleted_at ?? null);
+    return {
+      machineRow: afterRow,
+      dbStatus: sameState && sameName && sameDeleted ? "matched" : "updated",
+    };
+  } catch (err) {
+    safeError("syncMachineOnWebhook failed:", String(err));
+    return { machineRow: null, dbStatus: "FAILED" };
   }
 }
 
@@ -677,9 +732,10 @@ function findError(d, obj) {
  * @param {Env} env
  * @param {AccountsData} accounts
  * @param {any} [machineRow]
+ * @param {string | null} [dbStatus]
  * @returns {View}
  */
-function buildView(ev, env, accounts, machineRow = null) {
+function buildView(ev, env, accounts, machineRow = null, dbStatus = null) {
   const type = String(ev.type ?? "");
   const meta = metaFor(type);
   const d = ev.data ?? {};
@@ -767,15 +823,15 @@ function buildView(ev, env, accounts, machineRow = null) {
     icon: meta.icon,
     collapsed: meta.collapsed,
     body: body.slice(0, MAX_CARD_CHILDREN),
-    footer: buildFooter(ev, type, isSnapshot, obj),
+    footer: buildFooter(ev, type, isSnapshot, obj, dbStatus),
     fallback:
       `${meta.title}: ${isTest ? "test" : name} [${account}]` + (d.state ? ` (${statePlain(d)})` : ""),
   };
 }
 
 /** aligned "key : value" lines, easy to copy
- * @param {any} ev @param {string} type @param {boolean} isSnapshot @param {any} obj */
-function buildFooter(ev, type, isSnapshot, obj) {
+ * @param {any} ev @param {string} type @param {boolean} isSnapshot @param {any} obj @param {string | null} [dbStatus] */
+function buildFooter(ev, type, isSnapshot, obj, dbStatus = null) {
   /** @type {[string, unknown][]} */
   const rows = [
     ["type", type],
@@ -783,6 +839,7 @@ function buildFooter(ev, type, isSnapshot, obj) {
     ["org", ev.orgId],
     ["event", ev.id],
   ];
+  if (dbStatus) rows.push(["db", dbStatus]);
   const lines = rows
     .filter(([, value]) => value)
     .map(([label, value]) => `${label.padEnd(FOOTER_LABEL_WIDTH)}: ${safeCode(value)}`);
@@ -4839,41 +4896,46 @@ async function handleInstaboxWebhook(req, env, url, ctx) {
     return new Response("bad json", { status: 400 });
   }
 
-  // 2) auto-capture machine metadata in background + fetch notes for sandbox events
+  // 2) verify & update machine row in D1 before posting card; never block or fail Slack post
   const evType = String(event.type ?? "");
   const sandbox = event.data?.sandbox;
   const orgId = typeof event.orgId === "string" ? event.orgId : "";
   const sandboxId = typeof sandbox?.id === "string" ? sandbox.id : "";
   let machineRow = null;
+  /** @type {string | null} */
+  let dbStatus = null;
   if (evType.startsWith("sandbox.") && ORG_ID.test(orgId) && MACHINE_ID.test(sandboxId)) {
-    const now = typeof event.createdAt === "string" ? event.createdAt : new Date().toISOString();
+    const now = typeof event.createdAt === "string" && event.createdAt.trim()
+      ? event.createdAt.trim()
+      : new Date().toISOString();
     const isDeleted = evType === "sandbox.deleted";
     const evState = isDeleted
       ? "deleted"
       : (typeof event.data?.state === "string" && event.data.state.trim() ? event.data.state.trim() : null);
-    const bgSync = (async () => {
-      await upsertMachineOnWebhook(env, {
-        machineId: sandboxId,
-        orgId,
-        name: typeof sandbox?.name === "string" ? sandbox.name : null,
-        state: evState,
-        isStarted: evType === "sandbox.started",
-        isDeleted,
-        now,
-      });
-      if (evType === "sandbox.created" || evType === "sandbox.deleted") {
-        await reconcileOrg(env, orgId, accounts);
-      }
-    })().catch((err) => {
-      safeError("webhook background sync failed:", String(err));
+
+    const syncRes = await syncMachineOnWebhook(env, {
+      machineId: sandboxId,
+      orgId,
+      name: typeof sandbox?.name === "string" ? sandbox.name : null,
+      state: evState,
+      isStarted: evType === "sandbox.started",
+      isDeleted,
+      now,
     });
-    ctx.waitUntil(bgSync);
-    const notesMap = await getNotes(env, [sandboxId]);
-    machineRow = notesMap[sandboxId] ?? null;
+    machineRow = syncRes.machineRow;
+    dbStatus = syncRes.dbStatus;
+
+    if (evType === "sandbox.created" || evType === "sandbox.deleted") {
+      ctx.waitUntil(
+        reconcileOrg(env, orgId, accounts).catch((err) => {
+          safeError("webhook background reconcile failed:", String(err));
+        })
+      );
+    }
   }
 
   // 3) build + send (container card first, classic blocks if Slack refuses it)
-  const view = buildView(event, env, accounts, machineRow);
+  const view = buildView(event, env, accounts, machineRow, dbStatus);
   const iconBase = (env.PUBLIC_URL ?? url.origin).replace(/\/$/, "");
 
   // incoming webhook: container card first, classic blocks if Slack refuses it
@@ -4965,6 +5027,7 @@ export const __test = {
   accountLabel,
   menuAccounts,
   upsertMachineOnWebhook,
+  syncMachineOnWebhook,
   liveMachineCount,
   reconcileOrg,
   mapWithConcurrency,

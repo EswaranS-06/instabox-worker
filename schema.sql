@@ -18,6 +18,7 @@ CREATE TABLE IF NOT EXISTS machines (
   notes TEXT,
   state TEXT,
   deleted_at TEXT,
+  last_event_at TEXT,
   first_seen TEXT,
   last_started TEXT,
   last_seen TEXT,

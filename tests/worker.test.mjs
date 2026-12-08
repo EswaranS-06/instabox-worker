@@ -27,6 +27,7 @@ const {
   separate,
   EVENT_CATALOG,
   upsertMachineOnWebhook,
+  syncMachineOnWebhook,
   liveMachineCount,
   reconcileOrg,
   getNotes,
@@ -888,17 +889,30 @@ function makeStatefulMachineDb(initialRows = []) {
               .sort((a, b) => String(b.last_seen ?? "").localeCompare(String(a.last_seen ?? "")));
             return { results: matched };
           }
-          if (/WHERE machine_id IN/i.test(sql)) {
-            return { results: args.map((id) => rows.get(id)).filter(Boolean) };
+          if (/WHERE\s+machine_id\s*=\s*\?\s+LIMIT\s+1/i.test(sql)) {
+            const r = rows.get(args[0]);
+            return { results: r ? [{ ...r }] : [] };
           }
-          return { results: [...rows.values()] };
+          if (/WHERE machine_id IN/i.test(sql)) {
+            return { results: args.map((id) => rows.get(id)).filter(Boolean).map((r) => ({ ...r })) };
+          }
+          return { results: [...rows.values()].map((r) => ({ ...r })) };
         },
         run: async () => {
           log.push({ sql, args });
           if (/INSERT INTO machines/i.test(sql)) {
-            const [machineId, orgId, name, firstSeen, lastStarted, lastSeen, updatedAt, state, deletedAt] = args;
+            const [machineId, orgId, name, firstSeen, lastStarted, lastSeen, updatedAt, state, deletedAt, lastEventAt] = args;
             const existing = rows.get(machineId);
             if (existing) {
+              const hasEventGuard = /julianday\(excluded\.last_event_at\)/i.test(sql);
+              if (hasEventGuard) {
+                if (existing.state === "deleted") {
+                  return { success: true, meta: { changes: 0 } };
+                }
+                if (existing.last_event_at && lastEventAt && Date.parse(lastEventAt) < Date.parse(existing.last_event_at)) {
+                  return { success: true, meta: { changes: 0 } };
+                }
+              }
               const isPermDeleted = existing.state === "deleted";
               existing.org_id = orgId;
               existing.name = name ?? existing.name;
@@ -907,6 +921,7 @@ function makeStatefulMachineDb(initialRows = []) {
               existing.last_started = lastStarted ?? existing.last_started ?? null;
               existing.last_seen = lastSeen;
               existing.updated_at = updatedAt;
+              if (lastEventAt !== undefined) existing.last_event_at = lastEventAt;
             } else {
               rows.set(machineId, {
                 machine_id: machineId,
@@ -922,6 +937,7 @@ function makeStatefulMachineDb(initialRows = []) {
                 updated_at: updatedAt,
                 state: state ?? null,
                 deleted_at: deletedAt ?? null,
+                last_event_at: lastEventAt ?? null,
               });
             }
             return { success: true, meta: { changes: 1 } };
@@ -1288,6 +1304,7 @@ test("Phase 1: reads filter deleted_at IS NULL and /note modal prefills deleted 
 test("Phase 1: migrations and schema.sql parse cleanly", async () => {
   const m1 = readFileSync("migrations/0001_baseline.sql", "utf8");
   const m2 = readFileSync("migrations/0002_lifecycle.sql", "utf8");
+  const m3 = readFileSync("migrations/0003_last_event_at.sql", "utf8");
   const schema = readFileSync("schema.sql", "utf8");
 
   assert.match(m1, /CREATE TABLE IF NOT EXISTS accounts/i);
@@ -1297,9 +1314,11 @@ test("Phase 1: migrations and schema.sql parse cleanly", async () => {
   assert.match(m2, /ALTER TABLE machines ADD COLUMN deleted_at TEXT;/i);
   assert.match(m2, /CREATE INDEX IF NOT EXISTS .* ON machines\(org_id, deleted_at\);/i);
   assert.match(m2, /CREATE TABLE IF NOT EXISTS actions_log/i);
+  assert.match(m3, /ALTER TABLE machines ADD COLUMN last_event_at TEXT;/i);
 
   assert.match(schema, /state TEXT/i);
   assert.match(schema, /deleted_at TEXT/i);
+  assert.match(schema, /last_event_at TEXT/i);
   assert.match(schema, /ON machines\(org_id, deleted_at\)/i);
   assert.match(schema, /CREATE TABLE IF NOT EXISTS actions_log/i);
 
@@ -1316,9 +1335,11 @@ test("Phase 1: migrations and schema.sql parse cleanly", async () => {
     const dbMig = new sqliteMod.DatabaseSync(":memory:");
     dbMig.exec(m1);
     dbMig.exec(m2);
+    dbMig.exec(m3);
     const colsMig = dbMig.prepare("PRAGMA table_info(machines)").all().map((c) => c.name);
     assert.ok(colsMig.includes("state"));
     assert.ok(colsMig.includes("deleted_at"));
+    assert.ok(colsMig.includes("last_event_at"));
     const logCols = dbMig.prepare("PRAGMA table_info(actions_log)").all().map((c) => c.name);
     assert.deepEqual(logCols, ["id", "ts", "user_id", "action", "org_id", "machine_id", "target", "ok", "detail"]);
     dbMig.close();
@@ -2699,6 +2720,130 @@ test("P6: /delete modal open, auth, name confirm, DELETE with X-Confirm-Delete &
     assert.ok(db.rows.get("m_del1").deleted_at);
     assert.equal(actionLogs.at(-1)[2], "machine.delete");
     assert.equal(actionLogs.at(-1)[6], 1);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("Webhook D1 sync: late event, duplicate event, delete then stopped, machine made outside Slack, DB failure", async () => {
+  const whsec = "whsec_" + Buffer.from(webcrypto.getRandomValues(new Uint8Array(24))).toString("base64");
+  const db = makeStatefulMachineDb();
+  const env = {
+    SLACK_URL: "https://hooks.slack.com/services/T000/B000/XXX",
+    SLACK_SIGNING_SECRET: "slack_sec",
+    SLACK_ALLOWED_USERS: "U1",
+    SLACK_ALLOWED_CHANNEL: "C1",
+    INSTABOX_KEYS: JSON.stringify({ org_test1: "ibk_1" }),
+    ORG_NAMES: JSON.stringify({ org_test1: "E27" }),
+    WHSEC_LIST: whsec,
+    DB: db,
+  };
+  resetAccountsCache();
+
+  const origFetch = globalThis.fetch;
+  /** @type {any[]} */
+  const slackCards = [];
+  globalThis.fetch = async (url, init) => {
+    if (String(url) === env.SLACK_URL) {
+      slackCards.push(JSON.parse(String(init?.body ?? "{}")));
+      return new Response("ok", { status: 200 });
+    }
+    if (String(url).includes("/v1/machines")) {
+      return new Response(JSON.stringify({ machines: [] }), { status: 200 });
+    }
+    return new Response("ok", { status: 200 });
+  };
+
+  const postEvent = async (ev) => {
+    const body = JSON.stringify(ev);
+    const promises = [];
+    const res = await worker.fetch(
+      new Request("https://worker.example/", { method: "POST", headers: await signInstabox(body, whsec), body }),
+      env,
+      { waitUntil: (p) => promises.push(p) }
+    );
+    await Promise.all(promises);
+    return res;
+  };
+
+  try {
+    // 1) Machine made outside Slack (CLI/UI) -> inserted, footer shows db: updated
+    const r1 = await postEvent({
+      id: "evt_cli_1",
+      type: "sandbox.started",
+      orgId: "org_test1",
+      createdAt: "2026-12-08T05:00:00Z",
+      data: { state: "running", sandbox: { id: "m_cli1", name: "cli-box" } },
+    });
+    assert.equal(r1.status, 200);
+    assert.equal(db.rows.get("m_cli1")?.name, "cli-box");
+    assert.equal(db.rows.get("m_cli1")?.state, "running");
+    assert.equal(db.rows.get("m_cli1")?.last_event_at, "2026-12-08T05:00:00Z");
+    assert.match(JSON.stringify(slackCards.at(-1)), /db\s*: updated/);
+
+    // 2) Duplicate event (same timestamp & state) -> footer shows db: matched
+    await postEvent({
+      id: "evt_cli_1_dup",
+      type: "sandbox.started",
+      orgId: "org_test1",
+      createdAt: "2026-12-08T05:00:00Z",
+      data: { state: "running", sandbox: { id: "m_cli1", name: "cli-box" } },
+    });
+    assert.match(JSON.stringify(slackCards.at(-1)), /db\s*: matched/);
+
+    // 3) Late event (older createdAt) -> ignored, state stays running, footer shows db: old event ignored
+    await postEvent({
+      id: "evt_cli_late",
+      type: "sandbox.stopped",
+      orgId: "org_test1",
+      createdAt: "2026-12-08T04:55:00Z",
+      data: { state: "stopped", sandbox: { id: "m_cli1", name: "cli-box" } },
+    });
+    assert.equal(db.rows.get("m_cli1")?.state, "running");
+    assert.equal(db.rows.get("m_cli1")?.last_event_at, "2026-12-08T05:00:00Z");
+    assert.match(JSON.stringify(slackCards.at(-1)), /db\s*: old event ignored/);
+
+    // 4) Delete then stopped -> row kept with state='deleted', deleted_at=eventTime; late stopped ignored
+    await postEvent({
+      id: "evt_cli_del",
+      type: "sandbox.deleted",
+      orgId: "org_test1",
+      createdAt: "2026-12-08T05:05:00Z",
+      data: { state: "deleted", sandbox: { id: "m_cli1", name: "cli-box" } },
+    });
+    assert.ok(db.rows.has("m_cli1"));
+    assert.equal(db.rows.get("m_cli1")?.state, "deleted");
+    assert.equal(db.rows.get("m_cli1")?.deleted_at, "2026-12-08T05:05:00Z");
+    assert.match(JSON.stringify(slackCards.at(-1)), /db\s*: updated/);
+
+    await postEvent({
+      id: "evt_cli_after_del",
+      type: "sandbox.stopped",
+      orgId: "org_test1",
+      createdAt: "2026-12-08T05:06:00Z",
+      data: { state: "stopped", sandbox: { id: "m_cli1", name: "cli-box" } },
+    });
+    assert.equal(db.rows.get("m_cli1")?.state, "deleted");
+    assert.equal(db.rows.get("m_cli1")?.deleted_at, "2026-12-08T05:05:00Z");
+    assert.match(JSON.stringify(slackCards.at(-1)), /db\s*: old event ignored/);
+
+    // 5) DB failure -> footer shows db: FAILED, Slack card still posts (200)
+    const failEnv = { ...env, DB: makeFakeDb({ fail: true }) };
+    const failBody = JSON.stringify({
+      id: "evt_dbfail",
+      type: "sandbox.started",
+      orgId: "org_test1",
+      createdAt: "2026-12-08T05:10:00Z",
+      data: { state: "running", sandbox: { id: "m_dbfail", name: "fail-box" } },
+    });
+    resetAccountsCache();
+    const failRes = await worker.fetch(
+      new Request("https://worker.example/", { method: "POST", headers: await signInstabox(failBody, whsec), body: failBody }),
+      failEnv,
+      { waitUntil() {} }
+    );
+    assert.equal(failRes.status, 200);
+    assert.match(JSON.stringify(slackCards.at(-1)), /db\s*: FAILED/);
   } finally {
     globalThis.fetch = origFetch;
   }
