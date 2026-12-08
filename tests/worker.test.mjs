@@ -77,6 +77,9 @@ const {
   handleAddModalSubmission,
   handleAddPickOrgSubmission,
   handleAddConfirmReplaceSubmission,
+  buildDeleteModal,
+  buildDeleteResultView,
+  handleDeleteModalSubmission,
 } = __test;
 
 /** Generates a random 32-byte base64 key for tests. */
@@ -517,14 +520,13 @@ test("Part 2: handleNoteCommand unknown label & upsert, handleMachinesCommand ou
   assert.equal(upsertedArgs[4], "secondbrain");
 
   const machinesRes = await handleMachinesCommand({ DB: fakeDb }, accountsData);
-  // 20 rows -> 3 pages (8+8+4): 3 page headers + 20 machine sections + 1 context footer = 24 blocks
-  assert.equal(machinesRes.blocks.length, 24);
+  // 1 account entry (all 20 machines of org_test1) + 1 context footer = 2 blocks (<= 50)
+  assert.equal(machinesRes.blocks.length, 2);
   assert.ok(machinesRes.blocks.length <= 50);
-  assert.match(machinesRes.blocks[0].text.text, /Page 1\/3/);
-  assert.match(machinesRes.blocks[1].text.text, /_No purpose set - use \/note_/);
-  assert.match(machinesRes.blocks[1].text.text, /No purpose/);
-  assert.match(machinesRes.blocks[1].text.text, /Not started in 30 days/);
-  assert.match(machinesRes.blocks[23].elements[0].text, /Showing 20 tracked machines · 3 pages/);
+  assert.match(machinesRes.blocks[0].text.text, /_no purpose set - use \/note_/i);
+  assert.match(machinesRes.blocks[0].text.text, /No purpose/);
+  assert.match(machinesRes.blocks[0].text.text, /Not started in 30 days/);
+  assert.match(machinesRes.blocks[1].elements[0].text, /Showing 1 accounts · 20 live machines/);
   for (const b of machinesRes.blocks) {
     if (b.text) assert.ok(b.text.text.length <= 3000);
   }
@@ -897,10 +899,11 @@ function makeStatefulMachineDb(initialRows = []) {
             const [machineId, orgId, name, firstSeen, lastStarted, lastSeen, updatedAt, state, deletedAt] = args;
             const existing = rows.get(machineId);
             if (existing) {
+              const isPermDeleted = existing.state === "deleted";
               existing.org_id = orgId;
               existing.name = name ?? existing.name;
-              existing.state = state ?? existing.state ?? null;
-              existing.deleted_at = deletedAt ?? null;
+              existing.state = isPermDeleted ? "deleted" : (state ?? existing.state ?? null);
+              existing.deleted_at = isPermDeleted ? existing.deleted_at : (deletedAt ?? null);
               existing.last_started = lastStarted ?? existing.last_started ?? null;
               existing.last_seen = lastSeen;
               existing.updated_at = updatedAt;
@@ -944,6 +947,11 @@ function makeStatefulMachineDb(initialRows = []) {
         bind: (...args) => runWithArgs(args),
       };
     },
+    async batch(stmts) {
+      const results = [];
+      for (const s of stmts) results.push(await s.run());
+      return results;
+    },
   };
   return db;
 }
@@ -951,7 +959,7 @@ function makeStatefulMachineDb(initialRows = []) {
 test("Phase 1: reconcileOrg marks ghosts, revives returned machines, API failure changes nothing", async () => {
   const db = makeStatefulMachineDb([
     { machine_id: "m_ghost", org_id: "org_1", name: "phone", state: "running", deleted_at: null, last_seen: "2026-12-05T00:00:00Z" },
-    { machine_id: "m_revive", org_id: "org_1", name: "s555", state: "deleted", deleted_at: "2026-12-05T12:00:00Z", purpose: "Keep me", last_seen: "2026-12-05T12:00:00Z" },
+    { machine_id: "m_revive", org_id: "org_1", name: "s555", state: "stopped", deleted_at: "2026-12-05T12:00:00Z", purpose: "Keep me", last_seen: "2026-12-05T12:00:00Z" },
     { machine_id: "m_other_org", org_id: "org_2", name: "fin-box", state: "running", deleted_at: null, last_seen: "2026-12-05T00:00:00Z" },
   ]);
   const accounts = { keys: { org_1: "ibk_1", org_2: "ibk_2" }, orgNames: { org_1: "S555", org_2: "FIN" }, whsecs: [], whsecByOrg: {} };
@@ -963,6 +971,7 @@ test("Phase 1: reconcileOrg marks ghosts, revives returned machines, API failure
     globalThis.fetch = async () => new Response(JSON.stringify({ error: { code: "internal" } }), { status: 500 });
     const failRes = await reconcileOrg(env, "org_1", accounts);
     assert.equal(failRes.ok, false);
+    assert.match(failRes.reason ?? "", /500/);
     assert.equal(db.rows.get("m_ghost").deleted_at, null);
     assert.equal(db.rows.get("m_revive").deleted_at, "2026-12-05T12:00:00Z");
 
@@ -970,6 +979,7 @@ test("Phase 1: reconcileOrg marks ghosts, revives returned machines, API failure
     globalThis.fetch = async () => { throw new Error("network down"); };
     const netFail = await reconcileOrg(env, "org_1", accounts);
     assert.equal(netFail.ok, false);
+    assert.match(netFail.reason ?? "", /network down/);
     assert.equal(db.rows.get("m_ghost").deleted_at, null);
 
     // 3) Success: m_revive returned (revived, purpose kept, state updated), m_ghost marked deleted, org_2 untouched
@@ -977,7 +987,7 @@ test("Phase 1: reconcileOrg marks ghosts, revives returned machines, API failure
       machines: [{ id: "m_revive", name: "s555", state: "stopped" }],
     }), { status: 200 });
     const okRes = await reconcileOrg(env, "org_1", accounts);
-    assert.deepEqual(okRes, { ok: true, live: 1, removed: 1 });
+    assert.deepEqual(okRes, { ok: true, live: 1, removed: 1, machines: [{ id: "m_revive", name: "s555", state: "stopped" }] });
     assert.ok(db.rows.get("m_ghost").deleted_at);
     assert.equal(db.rows.get("m_revive").deleted_at, null);
     assert.equal(db.rows.get("m_revive").state, "stopped");
@@ -1679,9 +1689,10 @@ test("Phase 3: machine name validation, usage formatting, and /create modal Slac
   assert.equal(emptyModal.submit, undefined);
 
   const manyAccounts = Array.from({ length: 120 }, (_, i) => ({ orgId: `org_${i}`, label: `A${i}` }));
-  const m1 = buildCreateStep1Modal({ channelId: "C1", freeAccounts: manyAccounts });
+  const m1 = buildCreateStep1Modal({ channelId: "C1", accounts: manyAccounts, liveCounts: { org_0: 1 } });
   assert.equal(m1.blocks[1].element.options.length, 100);
-  assert.match(m1.blocks[0].text.text, /0\/1 used/);
+  assert.equal(m1.blocks[1].element.options[0].text.text, "A0 (has machine)");
+  assert.match(m1.blocks[0].text.text, /1 machine per account/i);
 
   const manySnaps = Array.from({ length: 120 }, (_, i) => ({ id: `sn_${i}`, name: `snap-${i}`, status: "ready" }));
   const m2 = buildCreateSnapshotModal({
@@ -1756,7 +1767,7 @@ test("Phase 3: /create account filtering, 1-per-account API guard, POST without 
 
   const origFetch = globalThis.fetch;
   try {
-    // 1) /create opens modal with ONLY org_free (org_busy has live machine)
+    // 1) /create opens modal listing ALL accounts with keys, tagging org_busy as "has machine"
     /** @type {any} */
     let opened = null;
     globalThis.fetch = async (url, init) => {
@@ -1774,7 +1785,9 @@ test("Phase 3: /create account filtering, 1-per-account API guard, POST without 
     );
     assert.equal(slashRes.status, 200);
     assert.equal(opened?.view?.callback_id, "ib_create_step1");
-    assert.deepEqual(opened.view.blocks[1].element.options.map((o) => o.value), ["org_free"]);
+    assert.deepEqual(opened.view.blocks[1].element.options.map((o) => o.value), ["org_busy", "org_free"]);
+    assert.equal(opened.view.blocks[1].element.options[0].text.text, "E27 (has machine)");
+    assert.equal(opened.view.blocks[1].element.options[1].text.text, "S555");
 
     // 2) Authorization check + invalid name check
     const unauth = await (await handleCreateStep1Submission(env, {
@@ -2405,5 +2418,288 @@ test("Phase 5: /add end-to-end (missing env, auth, 1 org, webhook create+test+re
     globalThis.fetch = origFetch;
     console.log = origLog;
     console.error = origErr;
+  }
+});
+
+test("P1-P5: permanent delete (no revive), DB.batch + per-account refresh errors, all-account /machines, WHSEC_LIST fallback, hourly cron", async () => {
+  // P1: sandbox.deleted is final (state='deleted' cannot be revived by reconcileOrg or subsequent webhook)
+  const dbP1 = makeStatefulMachineDb([
+    { machine_id: "m_perm_del", org_id: "org_1", name: "old-box", state: "deleted", deleted_at: "2026-12-07T00:00:00Z", last_seen: "2026-12-07T00:00:00Z" },
+  ]);
+  const accountsP1 = { keys: { org_1: "ibk_1" }, orgNames: { org_1: "E27" }, whsecs: [], whsecByOrg: {} };
+  const origFetch = globalThis.fetch;
+  let batchCalled = false;
+  const origBatch = dbP1.batch;
+  dbP1.batch = async (stmts) => { batchCalled = true; return origBatch(stmts); };
+
+  try {
+    globalThis.fetch = async () => new Response(JSON.stringify({
+      machines: [{ id: "m_perm_del", name: "old-box", state: "running" }],
+    }), { status: 200 });
+    await reconcileOrg({ DB: dbP1 }, "org_1", accountsP1);
+    assert.equal(batchCalled, true);
+    assert.equal(dbP1.rows.get("m_perm_del").state, "deleted");
+    assert.equal(dbP1.rows.get("m_perm_del").deleted_at, "2026-12-07T00:00:00Z");
+
+    // Out-of-order sandbox.started webhook also cannot revive state='deleted'
+    await upsertMachineOnWebhook({ DB: dbP1 }, {
+      machineId: "m_perm_del",
+      orgId: "org_1",
+      name: "old-box",
+      state: "running",
+      isStarted: true,
+      isDeleted: false,
+      now: "2026-12-08T01:00:00Z",
+    });
+    assert.equal(dbP1.rows.get("m_perm_del").state, "deleted");
+    assert.equal(dbP1.rows.get("m_perm_del").deleted_at, "2026-12-07T00:00:00Z");
+
+    // P2: /machines refresh reports machine, "no machine", and error reason per account
+    /** @type {any} */
+    let refreshReply = null;
+    globalThis.fetch = async (url, init) => {
+      if (String(url) === "https://hooks.slack.com/actions/resp") {
+        refreshReply = JSON.parse(String(init?.body ?? "{}"));
+        return new Response("ok", { status: 200 });
+      }
+      const key = String(/** @type {any} */ (init?.headers)?.["X-API-Key"] ?? "");
+      if (key === "ibk_1") return new Response(JSON.stringify({ machines: [{ id: "m_1", name: "box-1", state: "running" }] }), { status: 200 });
+      if (key === "ibk_2") return new Response(JSON.stringify({ machines: [] }), { status: 200 });
+      return new Response(JSON.stringify({ error: { code: "expired_key" } }), { status: 401 });
+    };
+    const accountsP2 = {
+      keys: { org_1: "ibk_1", org_2: "ibk_2", org_3: "ibk_3" },
+      orgNames: { org_1: "E27", org_2: "FIN", org_3: "VPN" },
+      whsecs: [],
+      whsecByOrg: {},
+    };
+    await refreshMachines({ DB: dbP1 }, accountsP2, "https://hooks.slack.com/actions/resp");
+    assert.ok(refreshReply);
+    const refreshText = JSON.stringify(refreshReply.blocks);
+    assert.match(refreshText, /box-1.*running/);
+    assert.match(refreshText, /FIN.*no machine/);
+    assert.match(refreshText, /VPN.*401.*expired_key/);
+
+    // P3: /machines shows one entry per account (25 accounts, no 20-row cap, <= 50 blocks)
+    /** @type {Record<string, string>} */
+    const keys25 = {};
+    /** @type {Record<string, string>} */
+    const names25 = {};
+    const initial25 = [];
+    for (let i = 0; i < 25; i++) {
+      const orgId = `org_m${i}`;
+      keys25[orgId] = `ibk_${i}`;
+      names25[orgId] = `ACC${i}`;
+      if (i < 22) {
+        initial25.push({ machine_id: `m_x${i}`, org_id: orgId, name: `vm-${i}`, state: "running", deleted_at: null, last_seen: "2026-12-08T00:00:00Z" });
+      }
+    }
+    const db25 = makeStatefulMachineDb(initial25);
+    const machRes25 = await handleMachinesCommand({ DB: db25 }, { keys: keys25, orgNames: names25, whsecs: [], whsecByOrg: {} });
+    assert.ok(machRes25.blocks.length <= 50);
+    const machText25 = JSON.stringify(machRes25.blocks);
+    assert.match(machText25, /Showing 25 accounts · 22 live machines/);
+    assert.match(machText25, /ACC24.*no machine/);
+
+    // P4: Webhook verify for known org tries D1 secret and then WHSEC_LIST
+    const d1Whsec = "whsec_" + Buffer.from(webcrypto.getRandomValues(new Uint8Array(24))).toString("base64");
+    const envWhsec = "whsec_" + Buffer.from(webcrypto.getRandomValues(new Uint8Array(24))).toString("base64");
+    const encKey = makeTestKey();
+    const d1WhsecEnc = await encryptSecret(d1Whsec, encKey);
+    const accDb = {
+      prepare(sql) {
+        if (/FROM accounts/i.test(sql)) {
+          return { all: async () => ({ results: [{ org_id: "org_known", label: "E27", sort_order: 10, enabled: 1, api_key_enc: null, whsec_enc: d1WhsecEnc }] }) };
+        }
+        return { bind: () => ({ all: async () => ({ results: [] }), run: async () => ({ success: true }) }) };
+      },
+    };
+    resetAccountsCache();
+    globalThis.fetch = async () => new Response("ok", { status: 200 });
+    const whBody = JSON.stringify({ id: "evt_p4", type: "webhook.test", orgId: "org_known", data: {} });
+    const envP4 = {
+      SLACK_URL: "https://hooks.slack.com/services/T/B/X",
+      ENCRYPTION_KEY: encKey,
+      WHSEC_LIST: envWhsec,
+      DB: accDb,
+    };
+    const p4Res = await worker.fetch(
+      new Request("https://worker.example/", { method: "POST", headers: await signInstabox(whBody, envWhsec), body: whBody }),
+      envP4,
+      { waitUntil() {} }
+    );
+    assert.equal(p4Res.status, 200);
+
+    // P5: scheduled() reconciles all accounts with max 5 parallel + wrangler.toml has cron & real database_id
+    let active = 0;
+    let maxActive = 0;
+    const keys7 = {};
+    for (let i = 0; i < 7; i++) keys7[`org_s${i}`] = `ibk_s${i}`;
+    globalThis.fetch = async () => {
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      await new Promise((r) => setTimeout(r, 10));
+      active -= 1;
+      return new Response(JSON.stringify({ machines: [] }), { status: 200 });
+    };
+    resetAccountsCache();
+    const cronPromises = [];
+    await worker.scheduled({}, { INSTABOX_KEYS: JSON.stringify(keys7), DB: dbP1 }, { waitUntil: (p) => cronPromises.push(p) });
+    await Promise.all(cronPromises);
+    assert.ok(maxActive <= 5 && maxActive >= 1, `expected concurrency 1..5, got ${maxActive}`);
+
+    const wranglerToml = readFileSync("wrangler.toml", "utf8");
+    assert.match(wranglerToml, /crons\s*=\s*\["0 \* \* \* \*"\]/);
+    assert.match(wranglerToml, /database_id\s*=\s*"eea6099e-1af7-43c8-ba56-0313f15fb9da"/);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("P6: /delete modal open, auth, name confirm, DELETE with X-Confirm-Delete & Idempotency-Key, 403 scope, 404, actions_log", async () => {
+  const signingSecret = "slack_sec";
+  const db = makeStatefulMachineDb([
+    { machine_id: "m_del1", org_id: "org_1", name: "dev-box", state: "stopped", deleted_at: null, last_seen: "2026-12-08T00:00:00Z" },
+  ]);
+  /** @type {any[]} */
+  const actionLogs = [];
+  const origPrepare = db.prepare.bind(db);
+  db.prepare = (sql) => {
+    const basePrep = origPrepare(sql);
+    return {
+      all: () => basePrep.all(),
+      bind: (...args) => {
+        const bound = basePrep.bind(...args);
+        return {
+          all: () => bound.all(),
+          run: async () => {
+            if (/INSERT INTO actions_log/i.test(sql)) {
+              actionLogs.push(args);
+              return { success: true };
+            }
+            if (/UPDATE machines SET state = 'deleted', deleted_at = \?, updated_at = \? WHERE machine_id = \?/i.test(sql)) {
+              const [deletedAt, updatedAt, machineId] = args;
+              const row = db.rows.get(machineId);
+              if (row) {
+                row.state = "deleted";
+                row.deleted_at = deletedAt;
+                row.updated_at = updatedAt;
+              }
+              return { success: true, meta: { changes: row ? 1 : 0 } };
+            }
+            return bound.run();
+          },
+        };
+      },
+    };
+  };
+
+  const env = {
+    SLACK_SIGNING_SECRET: signingSecret,
+    SLACK_BOT_TOKEN: "xoxb-test",
+    SLACK_ALLOWED_USERS: "U1",
+    SLACK_ALLOWED_CHANNEL: "C1",
+    ORG_NAMES: JSON.stringify({ org_1: "E27" }),
+    INSTABOX_KEYS: JSON.stringify({ org_1: "ibk_del_1" }),
+    DB: db,
+  };
+  resetAccountsCache();
+
+  const mDel = buildDeleteModal({
+    channelId: "C1",
+    accounts: [{ orgId: "org_1", label: "E27" }],
+    liveByOrg: { org_1: { machine_id: "m_del1", name: "dev-box", state: "stopped" } },
+  });
+  const mDone = buildDeleteResultView({ account: "E27", machineName: "dev-box", message: "Deleted" });
+  for (const v of [mDel, mDone]) {
+    assert.ok(v.title.text.length <= 24);
+    if (v.submit) assert.ok(v.submit.text.length <= 24);
+    if (v.close) assert.ok(v.close.text.length <= 24);
+    assert.ok(v.blocks.length <= 100);
+    if (v.private_metadata) assert.ok(v.private_metadata.length <= 3000);
+  }
+
+  const origFetch = globalThis.fetch;
+  try {
+    // 1) /delete opens modal
+    /** @type {any} */
+    let opened = null;
+    globalThis.fetch = async (url, init) => {
+      if (String(url) === "https://slack.com/api/views.open") {
+        opened = JSON.parse(String(init?.body ?? "{}"));
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      return new Response("not found", { status: 404 });
+    };
+    const slashBody = new URLSearchParams({ command: "/delete", user_id: "U1", channel_id: "C1", trigger_id: "trig_del" }).toString();
+    const openRes = await worker.fetch(
+      new Request("https://worker.example/slack", { method: "POST", headers: await signSlack(slashBody, signingSecret), body: slashBody }),
+      env,
+      { waitUntil() {} }
+    );
+    assert.equal(openRes.status, 200);
+    assert.equal(opened?.view?.callback_id, "ib_delete_modal");
+
+    const makeDelSubmit = (confirmName, userId = "U1", viewId = "V_DEL_M1") => ({
+      type: "view_submission",
+      user: { id: userId },
+      view: {
+        id: viewId,
+        callback_id: "ib_delete_modal",
+        private_metadata: JSON.stringify({ channel_id: "C1" }),
+        state: {
+          values: {
+            ib_del_account: { org_id: { selected_option: { value: "org_1" } } },
+            ib_del_confirm: { confirm_name: { value: confirmName } },
+          },
+        },
+      },
+    });
+
+    // 2) Unauthorized user rejected
+    const unauth = await (await handleDeleteModalSubmission(env, makeDelSubmit("dev-box", "U99"))).json();
+    assert.equal(unauth.response_action, "errors");
+
+    // 3) Name mismatch does not call DELETE
+    let delCalled = false;
+    globalThis.fetch = async (url, init) => {
+      if (init?.method === "DELETE") delCalled = true;
+      return new Response(JSON.stringify({ machines: [{ id: "m_del1", name: "dev-box", state: "stopped" }] }), { status: 200 });
+    };
+    const mismatch = await (await handleDeleteModalSubmission(env, makeDelSubmit("wrong-box"))).json();
+    assert.equal(mismatch.response_action, "errors");
+    assert.equal(delCalled, false);
+
+    // 4) 403 maps to machines:delete
+    globalThis.fetch = async (url, init) => {
+      if (init?.method === "DELETE") return new Response(JSON.stringify({ error: { code: "missing_scope" } }), { status: 403 });
+      return new Response(JSON.stringify({ machines: [{ id: "m_del1", name: "dev-box", state: "stopped" }] }), { status: 200 });
+    };
+    const err403 = await (await handleDeleteModalSubmission(env, makeDelSubmit("dev-box", "U1", "V_403"))).json();
+    assert.equal(err403.response_action, "errors");
+    assert.match(err403.errors.ib_del_confirm, /machines:delete/);
+    assert.equal(actionLogs.at(-1)[2], "machine.delete");
+    assert.equal(actionLogs.at(-1)[6], 0);
+
+    // 5) Success: DELETE with X-Confirm-Delete and Idempotency-Key, updates D1 state='deleted', logs actions_log
+    /** @type {any} */
+    let delReq = null;
+    globalThis.fetch = async (url, init) => {
+      if (init?.method === "DELETE") {
+        delReq = { url: String(url), headers: init?.headers };
+        return new Response(JSON.stringify({ id: "op_del1", type: "delete", state: "queued" }), { status: 202 });
+      }
+      return new Response(JSON.stringify({ machines: [{ id: "m_del1", name: "dev-box", state: "stopped" }] }), { status: 200 });
+    };
+    const delOk = await (await handleDeleteModalSubmission(env, makeDelSubmit("dev-box", "U1", "V_DEL_OK"))).json();
+    assert.equal(delOk.response_action, "update");
+    assert.equal(delReq.headers["X-Confirm-Delete"], "dev-box");
+    assert.equal(delReq.headers["Idempotency-Key"], "slack-delete-V_DEL_OK");
+    assert.equal(db.rows.get("m_del1").state, "deleted");
+    assert.ok(db.rows.get("m_del1").deleted_at);
+    assert.equal(actionLogs.at(-1)[2], "machine.delete");
+    assert.equal(actionLogs.at(-1)[6], 1);
+  } finally {
+    globalThis.fetch = origFetch;
   }
 });

@@ -7,3 +7,6 @@ keep_vars = true
 binding = "DB"
 database_name = "instabox-monitor"
 database_id = "eea6099e-1af7-43c8-ba56-0313f15fb9da"
+
+[triggers]
+crons = ["0 * * * *"]

@@ -1,6 +1,6 @@
 # instabox-worker
 
-Cloudflare Worker (`src/index.js`) that relays InstaBox webhooks to Slack and controls InstaBox machines from Slack buttons and slash commands (`/menu`, `/ssh`, `/mstatus`, `/start`, `/stop`, `/resume`, `/wake`, `/note`, `/machines`, `/snap`, `/create`, `/add`).
+Cloudflare Worker (`src/index.js`) that relays InstaBox webhooks to Slack and controls InstaBox machines from Slack buttons and slash commands (`/menu`, `/ssh`, `/mstatus`, `/start`, `/stop`, `/resume`, `/wake`, `/note`, `/machines`, `/snap`, `/create`, `/delete`, `/add`). Also runs an hourly cron (`0 * * * *`) to reconcile D1 with the InstaBox API.
 
 ## API Key Scopes
 
