@@ -28,11 +28,11 @@ pub fn default_vault_dir() -> PathBuf {
         if let Some(cfg) = dirs::config_dir() {
             return cfg.join("ibx");
         }
-        return dirs::home_dir()
+        dirs::home_dir()
             .unwrap_or_else(|| PathBuf::from("."))
             .join("AppData")
             .join("Roaming")
-            .join("ibx");
+            .join("ibx")
     }
     #[cfg(not(windows))]
     {

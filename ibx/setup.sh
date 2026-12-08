@@ -65,7 +65,7 @@ main() {
       target_ver="${req_version#ibx-v}"
       release_tag="ibx-v${target_ver}"
     else
-      local rel_json http_code
+      local http_code
       http_code="$(curl -sS -w '%{http_code}' -o "${tmp_dir}/releases.json" \
         -H "Accept: application/vnd.github+json" \
         -H "User-Agent: ibx-setup" \

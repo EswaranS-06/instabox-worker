@@ -118,7 +118,7 @@ function Main {
             if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
                 if (Get-Command winget -ErrorAction SilentlyContinue) {
                     winget install -e --id Git.Git --accept-package-agreements --accept-source-agreements | Out-Null
-                    Refresh-SessionPath
+                    Sync-SessionPath
                 }
             }
             if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
@@ -166,7 +166,7 @@ function Main {
             Write-Host "[ibx-setup] Installed ibx to $binPath"
         }
 
-        Ensure-UserPath $installDir
+        Add-UserPath $installDir
 
         if (-not (Test-Path $vaultDir)) {
             New-Item -ItemType Directory -Path $vaultDir -Force | Out-Null
@@ -176,7 +176,7 @@ function Main {
             }
         }
 
-        Ensure-RuntimeDeps
+        Install-RuntimeDependency
 
         & $binPath --version
         & $binPath doctor
@@ -197,13 +197,13 @@ function Add-SessionPath([string]$Dir) {
     }
 }
 
-function Refresh-SessionPath {
+function Sync-SessionPath {
     $machine = [Environment]::GetEnvironmentVariable('Path', 'Machine')
     $user = [Environment]::GetEnvironmentVariable('Path', 'User')
     $env:Path = @($user, $machine) -join ';'
 }
 
-function Ensure-UserPath([string]$Dir) {
+function Add-UserPath([string]$Dir) {
     Add-SessionPath $Dir
     $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
     $parts = @()
@@ -216,7 +216,7 @@ function Ensure-UserPath([string]$Dir) {
     }
 }
 
-function Ensure-RuntimeDeps {
+function Install-RuntimeDependency {
     if (-not (Get-Command ssh -ErrorAction SilentlyContinue)) {
         Write-Warning '[ibx-setup] ssh not found on PATH. Enable Windows OpenSSH Client to use ibx ssh.'
     }
@@ -225,7 +225,7 @@ function Ensure-RuntimeDeps {
         if (Get-Command winget -ErrorAction SilentlyContinue) {
             Write-Host '[ibx-setup] Installing Node.js LTS via winget...'
             winget install -e --id OpenJS.NodeJS.LTS --accept-package-agreements --accept-source-agreements | Out-Null
-            Refresh-SessionPath
+            Sync-SessionPath
         } else {
             Write-Warning '[ibx-setup] Node.js not found. Install Node.js LTS, then run: npm install -g instabox'
             return

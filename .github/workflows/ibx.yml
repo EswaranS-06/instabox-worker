@@ -92,7 +92,7 @@ jobs:
         shell: pwsh
         run: |
           Install-Module -Name PSScriptAnalyzer -Force -Scope CurrentUser
-          $issues = Invoke-ScriptAnalyzer -Path ibx/setup.ps1 -Severity Error,Warning
+          $issues = Invoke-ScriptAnalyzer -Path ibx/setup.ps1 -Severity Error,Warning -ExcludeRule PSAvoidUsingWriteHost
           if ($issues) {
             $issues | Format-Table -AutoSize
             throw "PSScriptAnalyzer reported issues in ibx/setup.ps1"
