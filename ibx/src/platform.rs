@@ -120,10 +120,11 @@ pub fn find_executable_in_path(name: &str, path_var: Option<&std::ffi::OsStr>) -
         }
         #[cfg(windows)]
         {
-            if candidate.is_file() {
-                return candidate;
-            }
-            if p.extension().is_none() {
+            if p.extension().is_some() {
+                if candidate.is_file() {
+                    return candidate;
+                }
+            } else {
                 for ext in &exts {
                     let with_ext = dir.join(format!("{name}{ext}"));
                     if with_ext.is_file() {
