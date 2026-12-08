@@ -126,6 +126,7 @@ InstaBox API keys stored per account should include:
 
 1. **Via Slack (`/add`)**: Run `/add` in the allowed Slack channel, enter the account label, `ibk_...` API key, and optional `whsec_...` secret. The Worker validates the key, resolves the organization, encrypts secrets with `ENCRYPTION_KEY` into D1 `accounts`, and optionally creates and tests the webhook.
 2. **Via CLI (`scripts/add-account.mjs`)**: Run `node scripts/add-account.mjs` to encrypt and insert/update an account in D1, or `node scripts/migrate-from-env.mjs` to migrate legacy env vars into D1.
+3. **Via Rust TUI ([ibx/README.md](ibx/README.md))**: Manage local multi-account keys and sync/onboard accounts with the Worker from the terminal.
 
 ---
 

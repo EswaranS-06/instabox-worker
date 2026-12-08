@@ -4,3 +4,6 @@
 accounts.local.json
 node_modules
 .wrangler
+ibx/target/
+vault.json
+master.key

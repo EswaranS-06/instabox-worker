@@ -1798,7 +1798,7 @@ case "$cmd" in
     sub="${{ARGS[1]:-}}"
     case "$sub" in
       create)
-        echo '{{"id":"wh_new99","orgId":"org_onboard42","url":"https://instabox-monitor.eswaransk06.workers.dev/","enabled":true,"secret":"whsec_FAKE_SIGNING_SECRET_9999"}}'
+        echo '{{"id":"wh_new99","orgId":"org_onboard42","url":"https://worker.example/","enabled":true,"secret":"whsec_FAKE_SIGNING_SECRET_9999"}}'
         ;;
       test)
         echo '{{"delivered":true,"webhookId":"wh_new99","secretHint":"whsec_FAKE_SIGNING_SECRET_9999"}}'

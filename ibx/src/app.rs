@@ -29,8 +29,8 @@ use crate::runner::{
 };
 use crate::vault::{AccountSummary, Vault};
 use crate::worker::{
-    check_worker_sync_env, create_worker_webhook, fetch_worker_health, run_worker_add_account,
-    test_worker_webhook, worker_label, DEFAULT_WORKER_DIR, DEFAULT_WORKER_URL,
+    check_worker_sync_env, create_worker_webhook, fetch_worker_health, resolve_worker_dir,
+    resolve_worker_url, run_worker_add_account, test_worker_webhook, worker_label,
     ONBOARD_WEBHOOK_EVENTS, WORKER_CACHE_WAIT_SECS,
 };
 
@@ -273,8 +273,8 @@ impl AppState {
             history,
             matcher: make_matcher(),
             api_base_url: DEFAULT_API_BASE.to_string(),
-            worker_base_url: DEFAULT_WORKER_URL.to_string(),
-            worker_dir: PathBuf::from(DEFAULT_WORKER_DIR),
+            worker_base_url: resolve_worker_url(),
+            worker_dir: resolve_worker_dir(),
             worker_cache_wait_secs: WORKER_CACHE_WAIT_SECS,
             http_client,
             max_retry_wait_secs: 10,
@@ -2318,6 +2318,14 @@ impl AppState {
                     self.pending_onboard = false;
                     let label = worker_label(&acc_name);
                     let worker_url = self.worker_base_url.clone();
+                    if worker_url.trim().is_empty() {
+                        self.pending_onboard = false;
+                        self.status_notice = Some(
+                            "Set IBX_WORKER_URL (e.g. https://<your-worker>.workers.dev) before running account onboard."
+                                .to_string(),
+                        );
+                        return;
+                    }
                     let worker_dir = self.worker_dir.clone();
                     let wait_secs = self.worker_cache_wait_secs;
                     let http = self.http_client.clone();

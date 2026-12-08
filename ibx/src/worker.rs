@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -11,9 +11,58 @@ use zeroize::Zeroizing;
 
 use crate::redact::{redact, redact_with_extra};
 
-pub const DEFAULT_WORKER_URL: &str = "https://instabox-monitor.eswaransk06.workers.dev";
-pub const DEFAULT_WORKER_DIR: &str = "/srv/instabox-worker";
 pub const WORKER_CACHE_WAIT_SECS: u64 = 65;
+
+/// Resolve the Worker base URL from `IBX_WORKER_URL` or `WORKER_URL` (empty if unset).
+pub fn resolve_worker_url() -> String {
+    for var in ["IBX_WORKER_URL", "WORKER_URL"] {
+        if let Ok(val) = std::env::var(var) {
+            let trimmed = val.trim().trim_end_matches('/');
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+/// Find the Worker repository root containing `scripts/add-account.mjs`.
+pub fn resolve_worker_dir() -> PathBuf {
+    for var in ["IBX_WORKER_DIR", "WORKER_DIR"] {
+        if let Ok(val) = std::env::var(var) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed);
+            }
+        }
+    }
+
+    let has_scripts = |p: &Path| p.join("scripts/add-account.mjs").is_file();
+
+    if let Ok(cwd) = std::env::current_dir() {
+        for ancestor in cwd.ancestors() {
+            if has_scripts(ancestor) {
+                return ancestor.to_path_buf();
+            }
+        }
+    }
+
+    if let Ok(exe) = std::env::current_exe() {
+        for ancestor in exe.ancestors() {
+            if has_scripts(ancestor) {
+                return ancestor.to_path_buf();
+            }
+        }
+    }
+
+    if let Some(repo_root) = Path::new(env!("CARGO_MANIFEST_DIR")).parent() {
+        if has_scripts(repo_root) {
+            return repo_root.to_path_buf();
+        }
+    }
+
+    PathBuf::from(".")
+}
 
 /// Canonical `sandbox.*` and `snapshot.*` webhook events from `WebhookEventType`.
 pub const ONBOARD_WEBHOOK_EVENTS: &[&str] = &[
@@ -85,7 +134,7 @@ pub fn check_worker_sync_env() -> Result<WorkerSyncEnv> {
     })
 }
 
-/// Uppercase label matching `/srv/instabox-worker/scripts/add-account.mjs` convention.
+/// Uppercase label matching `scripts/add-account.mjs` convention.
 pub fn worker_label(account_name: &str) -> String {
     account_name
         .trim()
@@ -102,7 +151,13 @@ pub fn worker_label(account_name: &str) -> String {
 
 /// Query `GET <worker_base_url>/health`.
 pub async fn fetch_worker_health(worker_base_url: &str, client: &Client) -> Result<WorkerHealth> {
-    let url = format!("{}/health", worker_base_url.trim_end_matches('/'));
+    let base = worker_base_url.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return Err(anyhow!(
+            "Worker URL is not configured. Set IBX_WORKER_URL (e.g. https://<your-worker>.workers.dev)."
+        ));
+    }
+    let url = format!("{base}/health");
     let resp = client
         .get(&url)
         .timeout(Duration::from_secs(10))
@@ -149,7 +204,13 @@ pub async fn create_worker_webhook(
     worker_base_url: &str,
     events: &[&str],
 ) -> Result<CreatedWebhook> {
-    let target_url = format!("{}/", worker_base_url.trim_end_matches('/'));
+    let base = worker_base_url.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return Err(anyhow!(
+            "Worker URL is not configured. Set IBX_WORKER_URL (e.g. https://<your-worker>.workers.dev)."
+        ));
+    }
+    let target_url = format!("{base}/");
     let mut args = vec![
         "webhooks".to_string(),
         "create".to_string(),
